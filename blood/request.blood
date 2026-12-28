@@ -1,0 +1,240 @@
+namespace ixian
+
+priv const DEFAULT_FORMAT: str = "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[ext=mp4]/bv*+ba/b"
+priv const FILE_LIMIT: u64 = 2147483648
+
+priv struct Config {
+    tmp: str = "/tmp/ixian-work"
+    store: str = ""
+    token: str = ""
+    downloader: str = "yt-dlp"
+    plugin: str = ""
+    format: str = DEFAULT_FORMAT
+    youtube_fast: bool = true
+    youtube_proxy: str = ""
+    ffprobe: str = "ffprobe"
+    ffmpeg: str = "ffmpeg"
+    timeout: u64 = 600000
+    info_timeout: u64 = 15000
+    limit: u64 = 4
+    queue: u64 = 32
+    job_ttl: u64 = 3600000
+    grace: u64 = 15000
+    log: bool = false
+}
+
+priv struct Problem {
+    code: u64 = 400
+    message: str
+    hint: str = ""
+    kind: str = "download_failed"
+}
+
+priv fn bad(message: str) -> Problem { Problem { message: message.clone() } }
+priv fn internal(message: str) -> Problem { Problem { code: 500, kind: "internal", message: message.clone() } }
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+priv fn platforms() -> Vec<str> { ["youtube", "x", "instagram", "tiktok"] }
+
+priv fn platform_for(host: str) -> str fails { Problem } {
+    for name in platforms() {
+        let domain = "$name.com"
+        if host == domain || host.ends_with(".$domain") { return name.clone() }
+    }
+    if host == "youtu.be" || host.ends_with(".youtu.be") { return "youtube" }
+    if host == "twitter.com" || host.ends_with(".twitter.com") { return "x" }
+    fail bad("cannot detect platform (supported: youtube, x, instagram, tiktok)")
+}
+
+priv fn decode(s: str, form: bool) -> str {
+    let result = ""
+    if form { std.enc.push_percent_decode_form_lossy(mut result, s) }
+    else { std.enc.push_percent_decode_lossy(mut result, s) }
+    result
+}
+
+priv fn split(s: str, sep: str) -> std.text.Pair {
+    s.split_once(sep) ?? std.text.Pair { before: s.clone(), after: "" }
+}
+
+priv fn parameters(query: str, info: bool) -> std.json.Value fails { Problem } {
+    let obj = std.json.object()
+    for pair in query.split("&") {
+        let parts = split(pair, "=")
+        let key = decode(parts.before, true)
+        if key.ends_with("_cookies") || key == "cookies" {
+            let path = if info { "/info" } else { "/download" }
+            fail Problem { message: "cookies are not accepted in GET query strings", hint: "send cookies in a POST $path JSON body instead" }
+        }
+        obj.push(key, .Str(decode(parts.after, true)))
+    }
+    obj.finish()
+}
+
+priv fn sanitize(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' {
+            i += 1
+            if i == s.len() { break }
+            let valid: [u8] = "\\/\"bfnrtu"
+            for c in valid {
+                if c == s.byte(i) { b.push_byte('\\'); break }
+            }
+        }
+        b.push_byte(s.byte(i))
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+priv fn json_body(body: str) -> std.json.Value fails { Problem } {
+    let obj = std.json.Value.parse(body) ?? (std.json.Value.parse(sanitize(body)) ?? fail bad("invalid JSON body"))
+    if !obj.is_object() { fail bad("expected a JSON object with a 'url' field") }
+    obj
+}
+
+priv fn field(obj: std.json.Value, name: str) -> std.json.Value { obj.get_view(name).cloned() ?? .Null }
+
+priv fn option(obj: std.json.Value, name: str, fallback: str = "") -> str fails { Problem } {
+    let .Some(v) = obj.get_view(name) else { return fallback.clone() }
+    if v.is_null() { return fallback.clone() }
+    let s = v.as_str_view() ?? fail bad("'$name' must be a string")
+    if s.is_empty() { return fallback.clone() }
+    s.to_owned()
+}
+
+priv fn numeric(v: std.json.Value) -> str {
+    if v.is_number() { return v.encode() }
+    v.as_str() ?? ""
+}
+
+priv struct Spec {
+    url: str
+    platform: str
+    canonical: str
+    timeout: u64
+    jar: str = ""
+    info: bool = false
+    youtube_fast: bool = false
+    inline: bool = false
+    selector: str = ""
+    audio: bool = false
+    ext: str = "mp4"
+    item: u64 = 1
+    embed: str = "-"
+    sponsor: str = "off"
+    quicktime: bool = false
+}
+
+priv fn selector(q: str, webm: bool, format: str) -> str fails { Problem } {
+    if q == "best" {
+        if webm { return "bv*[vcodec^=vp9]+ba[acodec=opus]/bv*[ext=webm]+ba/b[ext=webm]/bv*+ba/b" }
+        return format.clone()
+    }
+    if q == "data" {
+        if webm { return "b[height<=480][ext=webm]/b[height<=480]" }
+        return "b[height<=480]"
+    }
+    if q != "1080" && q != "720" && q != "480" { fail bad("unknown quality '$q'") }
+    let cap = "[height<=$q]"
+    let codec = if webm { "[vcodec^=vp9]+ba[acodec=opus]" } else { "[vcodec^=avc1]+ba[acodec^=mp4a]" }
+    "bv*$cap$codec/bv*$cap+ba/b$cap"
+}
+
+priv fn embeds(v: std.json.Value) -> str fails { Problem } {
+    if v.is_null() { return "-" }
+    let text = ""
+    if v.is_array() {
+        for i in 0..v.len() {
+            let value = v.at(i) ?? fail bad("invalid embed")
+            text.push(value.as_str() ?? fail bad("'embed' array entries must be strings"))
+            text.push(",")
+        }
+    } else { text = v.as_str() ?? fail bad("invalid embed") }
+    let subs = false
+    let thumbnail = false
+    let metadata = false
+    for part in text.split(",") {
+        match part.trim() {
+            "subs" => subs = true,
+            "thumbnail" => thumbnail = true,
+            "metadata" => metadata = true,
+            "" => (),
+            _ => fail bad("unknown embed '$part'"),
+        }
+    }
+    let tag = ""
+    if subs { tag.push("s") }
+    if thumbnail { tag.push("t") }
+    if metadata { tag.push("m") }
+    if tag.is_empty() { return "-" }
+    tag
+}
+
+priv fn parse(obj: std.json.Value, info: bool, cfg: Config) -> Spec fails { Problem } {
+    let raw = option(obj, "url")?.replace("\\", "").trim()
+    if raw.is_empty() { fail bad("missing 'url'") }
+    let url = http.parse_url(raw) ?? fail bad("invalid url (expected an absolute http(s) URL)")
+    let host = lower(url.host)
+    let requested = option(obj, "platform")?
+    if !requested.is_empty() && !platforms().contains(requested) { fail bad("unknown platform '$requested'") }
+    let platform = platform_for(host) ?? {
+        if !requested.is_empty() { fail bad("url host '$host' is not allowed for platform '$requested'") }
+        fail bad("cannot detect platform (supported: youtube, x, instagram, tiktok)")
+    }
+    if !requested.is_empty() && requested != platform { fail bad("url host '$host' is not allowed for platform '$requested'") }
+    let timeout = if info { cfg.info_timeout } else { cfg.timeout }
+    if obj.get_view("timeout_ms").is_some() || obj.get_view("timeoutMs").is_some() {
+        let t = obj.get("timeout_ms") ?? field(obj, "timeoutMs")
+        let ms = std.num.parse_f64(numeric(t).trim()) ?? 0.0
+        if !(ms > 0.0 && ms <= 600000.0) { fail bad("'timeout_ms' must be positive and at most 600000 milliseconds") }
+        timeout = ms.to_u64()
+    }
+    let jar = field(field(obj, "cookies"), platform).as_str() ?? option(obj, "${platform}_cookies")?
+    if jar.len() > 262144 { fail Problem { code: 413, message: "cookies exceed the 262144 byte limit" } }
+    let canonical = normalize(url, host, platform)
+    let spec = Spec { url: raw, platform, canonical, timeout, info, jar }
+    spec.youtube_fast = cfg.youtube_fast && spec.platform == "youtube"
+    if info { return spec }
+    let mode = lower(option(obj, "mode", "video")?)
+    if mode != "audio" && mode != "video" { fail bad("unknown mode '$mode'") }
+    spec.audio = mode == "audio"
+    let format = lower(option(obj, "audio_format")?)
+    if !spec.audio && !format.is_empty() { fail bad("'audio_format' requires mode=audio") }
+    let container = lower(option(obj, "container", "mp4")?)
+    if container != "mp4" && container != "webm" { fail bad("unknown container '$container'") }
+    spec.ext = container.clone()
+    let default_selector = selector(lower(option(obj, "quality", "best")?), container == "webm", cfg.format)?
+    if spec.audio {
+        spec.ext = if format.is_empty() { "m4a" } else { format.clone() }
+        if spec.ext != "m4a" && spec.ext != "mp3" { fail bad("unknown audio_format '$format'") }
+        default_selector = "ba/b"
+    }
+    let custom = option(obj, "format")?
+    spec.selector = if custom.is_empty() { default_selector.clone() } else { custom.clone() }
+    let item = field(obj, "item")
+    if !item.is_null() && item.as_str() != .Some("") {
+        spec.item = std.num.parse_u64(numeric(item).trim()) ?? 0
+        if spec.item == 0 { fail bad("invalid item (expected a number >= 1)") }
+    }
+    let inline = field(obj, "inline")
+    let flag = lower(inline.as_str() ?? inline.encode()).trim()
+    spec.inline = flag == "true" || flag == "1" || flag == "on" || flag == "yes" || flag == ""
+    spec.embed = embeds(field(obj, "embed"))?
+    spec.youtube_fast = spec.youtube_fast && !spec.audio && spec.ext == "mp4"
+        && spec.embed == "-" && custom.is_empty() && cfg.format == DEFAULT_FORMAT
+    let sponsor = option(obj, "sponsorblock")?.trim()
+    match sponsor {
+        "mark" | "remove" => spec.sponsor = sponsor.clone(),
+        "" | "off" | "none" => (),
+        _ => fail bad("unknown sponsorblock '$sponsor'"),
+    }
+    let compat = option(obj, "compatibility")?.trim()
+    match compat {
+        "quicktime" => spec.quicktime = !spec.audio,
+        "" | "off" | "none" => (),
+        _ => fail bad("unknown compatibility '$compat'"),
+    }
+    spec
+}

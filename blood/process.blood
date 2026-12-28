@@ -1,0 +1,316 @@
+namespace ixian
+
+priv struct Process {
+    child: Child = Child {}
+    stdout: Vec<u8> = []
+    stderr: Vec<u8> = []
+}
+
+priv fn argv(program: str, flags: [str]) -> std.NonEmptyVec<str> {
+    let args = std.NonEmptyVec.one(program.clone())
+    for flag in flags { args.push(flag.clone()) }
+    args
+}
+
+priv fn spawn(args: std.NonEmptyVec<str>) -> Process needs { Os } fails { Problem } {
+    let block = std.bytes.Bytes.new()
+    for arg in args.as_slice() {
+        if arg.contains("\0") { fail bad("NUL in argument") }
+        block.push_str(arg)
+        block.push_byte(0)
+    }
+    let child = Os.spawn(block)
+    if child.pid <= 0 { fail Problem { code: 502, message: "failed to run ${args.first()}", kind: "spawn_failed" } }
+    Process { child }
+}
+
+priv fn close_pipes(mut p: Process) needs { Os } {
+    Os.close(p.child.out)
+    Os.close(p.child.err)
+    p.child = Child {}
+}
+
+priv fn terminate(mut p: Process) needs { Os } {
+    if p.child.pid > 0 { let _ = Os.wait(p.child.pid, 1) }
+    close_pipes(mut p)
+}
+
+// Always drain both pipes, including bytes past the capture limit.
+priv fn drain(mut fd: i32, mut dest: Vec<u8>, cap: u64, mut buf: [u8]) needs { Os } {
+    if fd < 0 { return }
+    for _i in 0..16 {
+        let n = Os.read(fd, mut buf)
+        if n < 0 {
+            Os.close(fd)
+            fd = -1
+            return
+        }
+        if n == 0 { return }
+        let count = std.num.min(n.to_u64(), cap - dest.len())
+        dest.push_bytes(buf[0..count])
+    }
+}
+
+priv fn collect(mut p: Process, mut buf: [u8]) -> i32 needs { Os } {
+    drain(mut p.child.out, mut p.stdout, 16777216, mut buf)
+    drain(mut p.child.err, mut p.stderr, 65536, mut buf)
+    let rc = Os.wait(p.child.pid, 0)
+    if rc >= 0 {
+        drain(mut p.child.out, mut p.stdout, 16777216, mut buf)
+        drain(mut p.child.err, mut p.stderr, 65536, mut buf)
+        close_pipes(mut p)
+    }
+    rc
+}
+
+priv fn version(path: str, mut buf: [u8]) -> Option<str> needs { Runtime } {
+    let p = spawn(argv(path, ["--version"])) ?? return .None
+    let end = now() + 5000
+    while now() < end && Os.stopped() == 0 {
+        let fds: Vec<PollFd> = [PollFd { fd: p.child.out }, PollFd { fd: p.child.err }]
+        Os.poll(mut fds.slice_mut(0, 2), 25)
+        let rc = collect(mut p, mut buf)
+        if rc == 0 {
+            let text = p.stdout.to_str() ?? return .None
+            if !text.trim().is_empty() { return .Some(text.trim()) }
+        }
+        if rc >= 0 { return .None }
+    }
+    terminate(mut p)
+    .None
+}
+
+priv const PROGRESS: str = "download:ixian-progress|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.eta)s|%(progress._percent_str)s"
+
+priv fn command(cfg: Config, spec: Spec, dir: str, job: bool) -> std.NonEmptyVec<str> {
+    let args = std.NonEmptyVec.one(cfg.downloader.clone())
+    if spec.info { args.push("-J") }
+    args.push("--no-playlist")
+    args.push("--playlist-items")
+    args.push("${spec.item}")
+    if job {
+        args.push("--print-to-file")
+        args.push("after_move:filepath")
+        args.push("$dir/path.txt")
+        args.push("--progress")
+        args.push("--newline")
+        args.push("--progress-template")
+        args.push(PROGRESS.clone())
+    } else {
+        args.push("--no-progress")
+        if !spec.info {
+            args.push("--print")
+            args.push("after_move:filepath")
+        }
+    }
+    if !spec.info { args.push("--no-simulate") }
+    for arg in ["--socket-timeout", "10", "--retries", "3"] { args.push(arg.clone()) }
+    if !spec.info {
+        for arg in ["--max-filesize", "$FILE_LIMIT", "-f", spec.selector.clone(), "-o", "$dir/%(title)s [%(id)s].%(ext)s"] {
+            args.push(arg.clone())
+        }
+        if spec.audio {
+            for arg in ["-x", "--audio-format", spec.ext.clone(), "--audio-quality", "0"] { args.push(arg.clone()) }
+        } else {
+            args.push("--merge-output-format")
+            args.push(spec.ext.clone())
+        }
+    }
+    if !cfg.plugin.is_empty() {
+        args.push("--plugin-dirs")
+        args.push(cfg.plugin.clone())
+    }
+    if spec.platform == "youtube" && !cfg.youtube_proxy.is_empty() {
+        args.push("--proxy")
+        args.push(cfg.youtube_proxy.clone())
+    }
+    if spec.youtube_fast {
+        args.push("--extractor-args")
+        args.push(if spec.info { "youtube:ixian_player_cache=1" } else { "youtube:skip=hls;ixian_player_cache=1" })
+    }
+    if spec.embed.contains("s") { args.push("--embed-subs") }
+    if spec.embed.contains("t") { args.push("--embed-thumbnail") }
+    if spec.embed.contains("m") { args.push("--embed-metadata") }
+    if spec.sponsor != "off" {
+        args.push("--sponsorblock-${spec.sponsor}")
+        args.push("all")
+    }
+    if !spec.jar.is_empty() {
+        args.push("--cookies")
+        args.push("$dir/cookies.txt")
+    }
+    args.push("--")
+    args.push(spec.url.clone())
+    args
+}
+
+priv fn pick(mut out: std.json.Writer, obj: std.json.Value, keys: [str]) {
+    for k in keys {
+        if obj.get_view(k) is .Some(value) { out.field(k, value) }
+        else { out.field_null(k) }
+    }
+}
+
+priv fn project_metadata(obj: std.json.Value) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    pick(mut out, obj, ["title", "duration", "thumbnail", "uploader"])
+    if obj.get_view("is_live") is .Some(live) { out.field("is_live", live) }
+    else { out.field_bool("is_live", false) }
+    out.key("formats")
+    out.begin_array()
+    if obj.get_view("formats") is .Some(formats) && formats.is_array() {
+        for i in 0..formats.len() {
+            let .Some(format) = formats.at_view(i) else { continue }
+            out.begin_object()
+            pick(mut out, format, ["height", "ext", "vcodec", "acodec", "filesize"])
+            out.end_object()
+        }
+    }
+    out.end_array()
+    out.end_object()
+    out.finish()
+}
+
+priv fn metadata(text: str) -> str fails { Problem } {
+    let obj = std.json.Value.parse(text) ?? fail Problem { code: 502, message: "yt-dlp returned invalid JSON" }
+    if obj.get_view("entries") is .Some(entries) && entries.is_array() {
+        for i in 0..entries.len() {
+            let .Some(entry) = entries.at_view(i) else { continue }
+            if entry.is_object() { return project_metadata(entry) }
+        }
+    }
+    project_metadata(obj)
+}
+
+priv fn compatible(text: str) -> bool {
+    let obj = std.json.Value.parse(text) ?? return false
+    let .Some(streams) = obj.get_view("streams") else { return false }
+    let video = false
+    let audio = false
+    if !streams.is_array() { return false }
+    for i in 0..streams.len() {
+        let .Some(stream) = streams.at_view(i) else { continue }
+        let kind_field = stream.get_view("codec_type") ?? continue
+        let codec_field = stream.get_view("codec_name") ?? continue
+        let kind = kind_field.as_str_view() ?? continue
+        let codec = codec_field.as_str_view() ?? continue
+        if codec.is_empty() { continue }
+        if kind == "video" && !video {
+            if !std.text.eq_ignore_ascii_case(codec, "h264") { return false }
+            video = true
+        }
+        if kind == "audio" && !audio {
+            if !std.text.eq_ignore_ascii_case(codec, "aac") { return false }
+            audio = true
+        }
+    }
+    video
+}
+
+test "QuickTime checks the first named codec per stream type" {
+    assert compatible(r#"{"streams":[{"codec_type":"video","codec_name":"H264"}]}"#)
+    assert compatible(r#"{"streams":[{"codec_type":"audio","codec_name":""},{"codec_type":"audio","codec_name":"AAC"},{"codec_type":"video","codec_name":"h264"},{"codec_type":"video","codec_name":"vp9"}]}"#)
+    assert !compatible(r#"{"streams":[{"codec_type":"video","codec_name":"h264"},{"codec_type":"audio","codec_name":"opus"}]}"#)
+    assert !compatible(r#"{"streams":[{"codec_type":"audio","codec_name":"aac"}]}"#)
+}
+
+priv fn convert(cfg: Config, path: str, output: str, remux: bool) -> Process needs { Os } fails { Problem } {
+    let args = argv(cfg.ffmpeg, ["-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-i"])
+    args.push(path.clone())
+    if remux {
+        args.push("-c")
+        args.push("copy")
+    } else {
+        for arg in ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"] {
+            args.push(arg.clone())
+        }
+    }
+    args.push("-movflags")
+    args.push("+faststart")
+    args.push(output.clone())
+    spawn(args)?
+}
+
+priv fn contains_any(text: str, terms: Vec<str>) -> bool {
+    for term in terms { if text.contains(term) { return true } }
+    false
+}
+
+priv fn classify(text: str) -> u64 {
+    let codes: Vec<u64> = [429, 451, 401, 403, 404, 504, 400]
+    for code in codes {
+        if text.contains("http error $code") || text.contains("status code $code") { return code }
+    }
+    if contains_any(text, ["too many requests", "rate limit", "rate-limit"]) { return 429 }
+    if contains_any(text, ["not available in your country", "not available in your region", "geo-restrict", "geo restrict", "geo-block", "geo blocked", "blocked in your country", "unavailable for legal reasons"]) { return 451 }
+    if contains_any(text, ["login required", "sign in to", "sign in required", "authentication required", "requires authentication", "confirm your age", "age-restricted", "age restricted", "cookies", "logged-in", "logged in"]) { return 401 }
+    if contains_any(text, ["private video", "this video is private", "members-only", "members only", "join this channel", "subscriber", "paid", "purchase"]) { return 403 }
+    if contains_any(text, ["video unavailable", "this video is unavailable", "does not exist", "no longer available", "has been removed", "removed by the uploader", "not found", "unable to find", "no video", "no media"]) { return 404 }
+    if contains_any(text, ["timed out", "timeout"]) { return 504 }
+    if contains_any(text, ["unsupported url", "is not a valid url", "invalid url", "invalid request", "no suitable format", "requested format is not available"]) { return 400 }
+    502
+}
+
+priv fn failure(spec: Spec, stderr: str, rc: i32) -> Problem needs { std.sys.Clock } {
+    let code = classify(lower(stderr))
+    if spec.platform == "instagram" && code == 401 {
+        return Problem { code, message: "Instagram requires a login to access this post.", hint: session_hint(session(spec.jar, epoch())) }
+    }
+    if spec.platform == "youtube" && (code == 502 || code == 403) && stderr.contains("[youtube] [jsc] Error solving") {
+        return Problem { code, message: "YouTube player verification failed.", hint: "Retry the download. If it keeps failing, update yt-dlp and yt-dlp-ejs on the server." }
+    }
+    let message = if stderr.is_empty() { "yt-dlp exited with code $rc" } else { stderr.clone() }
+    let hint = match code {
+        400 => "check the url; pass the full post or video link",
+        401 => "sign in or pass cookies for this platform",
+        403 => "the post may be private or members-only; pass cookies with access",
+        404 => "the post or video may have been deleted or made private",
+        429 => "rate limited by the platform; wait and retry",
+        451 => "not available in this region; try a different network",
+        504 => "yt-dlp timed out; retry or raise the timeout",
+        _ => if spec.jar.is_empty() { "yt-dlp failed; check the url and try again" } else { "cookies may be invalid or incomplete; public posts download without cookies" },
+    }
+    Problem { code, message, hint }
+}
+
+test "metadata drops format urls" {
+    let text = metadata(r#"{"entries":[{"title":"test","formats":[{"url":"secret","height":720}]}]}"#)?
+    assert !text.contains("secret") && text.contains("720")
+}
+
+test "spawn and reap" {
+    provide { Os, std.sys.Host } {
+        let buf = Vec.filled<u8>(65536, 0)
+        let p = spawn(argv("/bin/echo", ["fixture"]))?
+        let rc: i32 = -1
+        while rc < 0 { rc = collect(mut p, mut buf.slice_mut(0, 65536)) }
+        assert rc == 0 && p.stdout.to_str()?.trim() == "fixture"
+    }
+}
+
+test "metadata selects the first object and preserves JSON values" {
+    let source = r#"{"entries":[null,{"title":"a \"quote\"","duration":1.5,"is_live":true,"formats":[{"height":720,"url":"secret"},{"ext":"webm"}]},{"title":"ignored"}]}"#
+    let obj = json_body(metadata(source)?)?
+    assert field(obj, "title").as_str() == .Some("a \"quote\"")
+    assert field(obj, "duration").as_f64() == .Some(1.5)
+    assert field(obj, "is_live") == .Bool(true)
+    assert field(obj, "thumbnail").is_null()
+    let formats = field(obj, "formats")
+    assert formats.len() == 2
+    assert formats.at(0)?.get_view("url").is_none()
+    assert field(formats.at(1)?, "ext").as_str() == .Some("webm")
+    let fallback = json_body(metadata(r#"{"entries":[],"formats":null}"#)?)?
+    assert field(fallback, "is_live") == .Bool(false)
+    assert field(fallback, "formats").encode() == "[]"
+}
+
+test "spawn reports the executable and rejects embedded NULs" {
+    provide { Os } {
+        let missing = argv("/nonexistent/ixian-test", ["argument"])
+        let .Err(e) = try spawn(missing) else { assert false; return }
+        assert e.kind == "spawn_failed" && e.message == "failed to run /nonexistent/ixian-test"
+        let .Err(invalid) = try spawn(argv("/bin/echo", ["a\0b"])) else { assert false; return }
+        assert invalid.message == "NUL in argument"
+    }
+}

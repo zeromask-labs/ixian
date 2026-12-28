@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,19 +13,31 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+_client = threading.local()
 
 
 def request(base, path, body=None):
     data = json.dumps(body).encode() if body is not None else None
     req = Request(base + path, data=data, headers={"Content-Type": "application/json"})
-    with build_opener(ProxyHandler({})).open(req, timeout=10) as response:
+    # Building an opener can construct a TLS context even for loopback HTTP.
+    # Keep that setup outside timed samples. Each request still uses fresh TCP.
+    if not hasattr(_client, "opener"):
+        _client.opener = build_opener(ProxyHandler({}))
+    with _client.opener.open(req, timeout=10) as response:
         if response.headers.get_content_type() == "application/json":
             return json.load(response)
         return response.read()
 
 
 @contextmanager
-def serve(root, downloader, *, cache=None, profile="debug"):
+def serve(root, downloader, *, cache=None, profile="debug", binary=None, settings=None):
+    with server_process(root, downloader, cache=cache, profile=profile,
+                        binary=binary, settings=settings) as (base, _):
+        yield base
+
+
+@contextmanager
+def server_process(root, downloader, *, cache=None, profile="debug", binary=None, settings=None):
     """Run on loopback with isolated scratch, cache, cookies and yt-dlp settings."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -45,7 +58,8 @@ def serve(root, downloader, *, cache=None, profile="debug"):
         "YTDLP_PLUGIN_DIR": str(root / "no-plugins"),
         "RUST_LOG": "warn",
     }
-    binary = TARGET / profile / "ixian"
+    env.update(settings or {})
+    binary = binary or os.environ.get("IXIAN_BINARY") or TARGET / profile / "ixian"
     with subprocess.Popen([binary], env=env) as process:
         try:
             deadline = time.monotonic() + 15
@@ -57,7 +71,7 @@ def serve(root, downloader, *, cache=None, profile="debug"):
                     time.sleep(0.025)
             else:
                 raise RuntimeError(f"ixian did not start (exit {process.poll()})")
-            yield base
+            yield base, process
         finally:
             process.terminate()
             try:

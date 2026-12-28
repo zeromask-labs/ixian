@@ -1,0 +1,371 @@
+namespace ixian
+
+priv struct Job {
+    id: str = ""
+    status: str = "queued"
+    platform: str = ""
+    inline: bool = false
+    progress: f64 = 0.0
+    bytes: u64 = 0
+    total: Option<u64> = .None
+    eta: Option<u64> = .None
+    error: str = "null"
+    scratch: Scratch = Scratch {}
+    media: Media = Media {}
+    finished: u64 = 0
+}
+
+@derive(Copy)
+priv enum Stage { Download, Probe, Convert }
+
+priv struct Work {
+    spec: Spec
+    key: str
+    job: Job
+    client: Client = Client {}
+    process: Process = Process {}
+    stage: Stage = .Download
+    deadline: u64 = 0
+    probe_end: u64 = 0
+    output: str = ""
+}
+
+priv struct Server {
+    cfg: Config
+    cache: Cache
+    version: Option<str>
+    started: u64
+    active: u64 = 0
+    keys: Set<str> = Set.new()
+    pending: Vec<Work> = []
+    history: Map<str, Job> = Map.new()
+    peers: Vec<Client> = []
+}
+
+priv fn snapshot(j: Job, position: u64) -> str {
+    let progress = (j.progress * 10.0).round() / 10.0
+    "{\"id\":\"${j.id}\",\"status\":\"${j.status}\",\"position\":$position,\"progress\":$progress,\"bytes\":${j.bytes},\"total_bytes\":${std.json.encode(j.total)},\"eta\":${std.json.encode(j.eta)},\"error\":${j.error}}"
+}
+
+priv fn amount(text: str) -> Option<u64> {
+    let n = std.num.parse_f64(text.trim()) ?? return .None
+    if n >= 0.0 && n < 18446744073709551616.0 { return .Some(n.to_u64()) }
+    .None
+}
+
+priv fn progress_line(mut j: Job, line: str) {
+    if !line.starts_with("ixian-progress|") { return }
+    let parts = line.split("|")
+    if parts.len() < 2 { return }
+    j.bytes = amount(parts[1]) ?? return
+    let size = amount(parts.get(2) ?? "") ?? (amount(parts.get(3) ?? "") ?? 0)
+    if size > 0 {
+        j.total = .Some(size)
+        j.progress = std.num.min(100.0, j.bytes.to_f64() / size.to_f64() * 100.0)
+    }
+    j.eta = amount(parts.get(4) ?? "")
+    if parts.len() > 5 {
+        let p = std.num.parse_f64(parts[5].trim().trim_matches("%")) ?? return
+        if p >= 0.0 { j.progress = std.num.min(p, 100.0) }
+    }
+}
+
+priv fn progress(mut w: Work) {
+    let bytes = w.process.stdout.view_of()
+    let .Some(end) = std.bytes.rfind_byte(bytes, '\n') else {
+        if bytes.len() > 4096 { w.process.stdout.clear() }
+        return
+    }
+    let lines = std.text.from_utf8_lossy(bytes[0..end])
+    w.process.stdout.consume(end + 1)
+    for line in lines.lines() { progress_line(mut w.job, line.trim()) }
+}
+
+priv fn output_file(dir: str, paths: str, item: u64) -> str fails { Problem } {
+    let chosen = ""
+    let i: u64 = 0
+    for line in paths.lines() {
+        let path = line.trim()
+        if path.is_empty() { continue }
+        i += 1
+        if i == 1 || i == item { chosen = path.clone() }
+    }
+    let pair = split_path(chosen)
+    if pair.before != dir || !safe_name(pair.after) || pair.after == "cookies.txt" || pair.after == "path.txt" || pair.after == ".ixian-lease" {
+        fail Problem { code: 502, message: "yt-dlp did not produce item $item", kind: "no_output" }
+    }
+    chosen
+}
+
+priv fn split_path(path: str) -> std.text.Pair {
+    path.rsplit_once("/") ?? std.text.Pair { before: "", after: path.clone() }
+}
+
+priv fn media_file(path: str, spec: Spec) -> Media needs { std.sys.Fs } fails { Problem } {
+    let missing = Problem { code: 502, message: "yt-dlp did not produce an output file", kind: "no_output" }
+    let st = std.sys.Fs.stat(path) ?? fail missing
+    if st.kind != .File { fail missing }
+    if st.len > FILE_LIMIT { fail Problem { code: 502, message: "output file is ${st.len} bytes, over the $FILE_LIMIT byte limit" } }
+    let name = split_path(path).after
+    let ext = extension(name)
+    if spec.audio && ext != spec.ext {
+        fail Problem { code: 502, message: "yt-dlp did not produce the requested .${spec.ext} audio file", kind: "no_output", hint: "Check that ffmpeg and ffprobe are available to yt-dlp." }
+    }
+    let mime = match ext {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        _ => "application/octet-stream",
+    }
+    Media { path: path.clone(), name, mime, size: st.len }
+}
+
+priv fn finish_video(mut w: Work, cfg: Config, remux: bool) -> bool needs { Runtime } fails { Problem } {
+    let path = w.job.media.path.clone()
+    let ext = extension(path)
+    if remux && (ext == "mp4" || ext == "m4v") { return true }
+    let stem = if ext.is_empty() { path.clone() } else { path[0..path.len() - ext.len() - 1].clone() }
+    w.output = if "$stem.mp4" == path { "$stem [quicktime].mp4" } else { "$stem.mp4" }
+    w.process = convert(cfg, path, w.output, remux)?
+    w.stage = .Convert
+    false
+}
+
+priv fn advance(mut w: Work, cfg: Config, mut buf: [u8]) -> bool needs { Runtime } fails { Problem } {
+    let rc = collect(mut w.process, mut buf)
+    if !w.job.id.is_empty() && w.stage is .Download { progress(mut w) }
+    if rc < 0 {
+        if w.stage is .Probe && now() >= w.probe_end {
+            terminate(mut w.process)
+            return finish_video(mut w, cfg, false)?
+        }
+        return false
+    }
+    let output = if rc == 0 { std.mem.take(mut w.process.stdout).into_str_lossy() } else { "" }
+    let stdout = output.trim_view()
+    let stderr = if rc == 0 { "" } else { std.mem.take(mut w.process.stderr).into_str_lossy().trim() }
+    if stderr.len() > 65536 { stderr = stderr[0..stderr.floor_char_boundary(65536)].clone() }
+    match w.stage {
+        .Download => {
+            let dir = w.job.scratch.dir.clone()
+            if !w.spec.jar.is_empty() {
+                let jar = "$dir/cookies.txt"
+                if std.sys.Fs.exists(jar) ?? fail internal("cannot check cookie jar") {
+                    std.sys.Fs.remove(jar) ?? fail internal("cannot remove cookie jar")
+                }
+            }
+            if rc != 0 {
+                if w.spec.youtube_fast && !w.spec.info && retry_with_hls(stderr) {
+                    // Keep the job, cache reservation and original deadline.
+                    w.spec.youtube_fast = false
+                    release(mut w.job.scratch)
+                    w.job.bytes = 0
+                    w.job.total = .None
+                    w.job.progress = 0.0
+                    w.job.eta = .None
+                    launch_download(mut w, cfg)?
+                    return false
+                }
+                fail failure(w.spec, stderr, rc)
+            }
+            if w.spec.info {
+                json(mut w.client, 200, metadata(stdout)?)
+                return true
+            }
+            let path = if w.job.id.is_empty() {
+                output_file(dir, stdout, w.spec.item)?
+            } else {
+                let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/path.txt", 1048576) ?? std.bytes.Bytes.new()
+                output_file(dir, data.into_str() ?? "", w.spec.item)?
+            }
+            w.job.media = media_file(path, w.spec)?
+            if w.spec.quicktime {
+                let args = argv(cfg.ffprobe, ["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json"])
+                args.push(path.clone())
+                w.process = spawn(args) ?? return finish_video(mut w, cfg, false)?
+                w.probe_end = now() + 30000
+                w.stage = .Probe
+                return false
+            }
+            true
+        },
+        .Probe => finish_video(mut w, cfg, rc == 0 && compatible(stdout))?,
+        .Convert => {
+            if rc != 0 { fail Problem { code: 502, message: "quicktime conversion failed: $stderr" } }
+            remove_file(w.job.media.path)
+            w.job.media = media_file(w.output, w.spec)?
+            true
+        },
+    }
+}
+
+priv fn retry_with_hls(stderr: str) -> bool {
+    let text = lower(stderr)
+    if !contains_any(text, ["requested format is not available", "no video formats found", "no suitable format"]) { return false }
+    let code = classify(text)
+    code == 400 || code == 404
+}
+
+priv fn launch_download(mut w: Work, cfg: Config) needs { Runtime } fails { Problem } {
+    w.job.scratch = scratch(cfg.tmp)?
+    let dir = w.job.scratch.dir.clone()
+    if !w.spec.jar.is_empty() {
+        std.sys.Fs.write_atomic("$dir/cookies.txt", w.spec.jar) ?? fail internal("cannot write cookie jar")
+    }
+    w.process = spawn(command(cfg, w.spec, dir, !w.job.id.is_empty()))?
+}
+
+priv fn complete(mut w: Work) needs { Runtime } fails { Problem } {
+    if w.job.id.is_empty() {
+        if !w.spec.info { serve_file(mut w.client, w.job.media, w.spec.platform, w.spec.inline)? }
+    } else {
+        w.job.bytes = w.job.media.size
+        w.job.total = .Some(w.job.bytes)
+        w.job.progress = 100.0
+        w.job.eta = .Some(0)
+    }
+    w.job.status = "done"
+}
+
+priv fn drive(mut s: Server, mut w: Work, mut buf: [u8]) needs { Runtime } fails { Problem } {
+    if w.deadline != 0 && now() >= w.deadline {
+        fail Problem { code: 504, message: "download timed out after ${w.spec.timeout}ms", kind: "timeout", hint: "yt-dlp timed out; retry or raise the timeout" }
+    }
+    if w.job.status == "queued" {
+        if !w.key.is_empty() {
+            if s.keys.contains(w.key) { return }
+            if lookup(mut s.cache, w.key, w.spec.platform) is .Some(media) {
+                w.job.media = media
+                if !w.job.id.is_empty() {
+                    w.job.scratch = scratch(s.cfg.tmp)?
+                    let target = "${w.job.scratch.dir}/media"
+                    if !copy_media(w.job.media.path, target, w.job.media.size) { fail internal("cannot keep job file") }
+                    w.job.media.path = target
+                }
+                complete(mut w)?
+                return
+            }
+        }
+        if s.active >= s.cfg.limit {
+            if !w.job.id.is_empty() { return }
+            fail Problem { code: 429, message: "too many concurrent downloads (limit: ${s.cfg.limit})" }
+        }
+        launch_download(mut w, s.cfg)?
+        w.job.status = "running"
+        if !w.job.id.is_empty() { w.deadline = now() + w.spec.timeout }
+        s.active += 1
+        if !w.key.is_empty() {
+            s.cache.misses += 1
+            let _ = s.keys.insert(w.key.clone())
+        }
+        return
+    }
+    if advance(mut w, s.cfg, mut buf)? {
+        if !w.key.is_empty() {
+            publish(mut s.cache, w.key, w.spec.platform, w.job.media) ?? std.sys.Stdio.eprintln("ixian: cannot publish cache entry")
+        }
+        complete(mut w)?
+    }
+}
+
+priv fn retire(mut s: Server, move w: Work, running: bool) needs { Runtime } {
+    if running {
+        s.active -= 1
+        let _ = s.keys.remove(w.key)
+    }
+    terminate(mut w.process)
+    if w.job.id.is_empty() || w.job.status != "done" { release(mut w.job.scratch) }
+    if !w.job.id.is_empty() {
+        w.job.finished = now()
+        let id = w.job.id.clone()
+        s.history.insert(move id, move w.job)
+    } else if w.client.fd >= 0 {
+        send(mut w.client)
+        if w.client.fd >= 0 { s.peers.push(move w.client) }
+    }
+}
+
+priv fn queue_size(s: Server) -> u64 {
+    let n: u64 = 0
+    for w in s.pending {
+        if !w.job.id.is_empty() && w.job.status == "queued" { n += 1 }
+    }
+    n
+}
+
+priv fn submit(mut s: Server, mut c: Client, move spec: Spec, job: bool) needs { Runtime } fails { Problem } {
+    let position = queue_size(s) + 1
+    if job && position > s.cfg.queue {
+        fail Problem { code: 429, message: "job queue is full (MAX_QUEUE=${s.cfg.queue})", hint: "wait for queued jobs to finish or raise MAX_QUEUE" }
+    }
+    spec.jar = resolve_jar(s.cfg.store, spec.platform, spec.jar)?
+    if !spec.jar.is_empty() { spec.youtube_fast = false }
+    let key = if s.cache.lock >= 0 && !spec.info { cache_key(spec) } else { "" }
+    let id = if job { uuid() } else { "" }
+    let state = Job { id: id.clone(), platform: spec.platform.clone(), inline: spec.inline }
+    let work = Work { spec, key, job: state }
+    if job {
+        json(mut c, 202, "{\"id\":\"$id\",\"status\":\"queued\",\"position\":$position}")
+    } else {
+        work.deadline = now() + work.spec.timeout
+        work.client = std.mem.replace(mut c, move Client {})
+    }
+    s.pending.push(move work)
+}
+
+priv fn expire_jobs(mut s: Server, all: bool) needs { Runtime } {
+    let ids: Vec<str> = []
+    let time = now()
+    for key in s.history.keys_view() {
+        if s.history.get_view(key) is .Some(job) {
+            if all || time - job.finished >= s.cfg.job_ttl { ids.push(key.clone()) }
+        }
+    }
+    for id in ids {
+        if s.history.remove(id) is .Some(job) { release(mut job.scratch) }
+    }
+}
+
+test "job progress prefers real size and accepts estimates" {
+    let j = Job {}
+    progress_line(mut j, "ixian-progress|5|NA|10|2|50.0%")
+    assert j.bytes == 5 && j.total == .Some(10) && j.eta == .Some(2)
+    assert j.progress == 50.0
+    let record = json_body(snapshot(j, 1))?
+    assert field(record, "progress").as_f64() == .Some(50.0)
+}
+
+test "progress keeps a partial line across pipe reads" {
+    let spec = parse(parameters("url=https://youtu.be/fixture", false)?, false, Config {})?
+    let w = Work { spec, key: "", job: Job {} }
+    w.process.stdout.push_str("noise\nixian-progress|5|10|NA|2\nixian-pro")
+    progress(mut w)
+    assert w.job.bytes == 5 && w.job.progress == 50.0
+    assert w.process.stdout.to_str()? == "ixian-pro"
+    w.process.stdout.push_str("gress|9|10|NA|1\n")
+    progress(mut w)
+    assert w.job.bytes == 9 && w.job.eta == .Some(1)
+    assert w.process.stdout.is_empty()
+}
+
+test "finished info download consumes captured bytes with lossy UTF-8" {
+    provide { Os, std.sys.Host } {
+        let cfg = Config {}
+        let spec = parse(parameters("url=https://youtu.be/fixture", true)?, true, cfg)?
+        let w = Work { spec, key: "", job: Job {} }
+        w.process = spawn(std.NonEmptyVec.one("/bin/echo"))?
+        w.process.stdout.push_str(r#"{"title":""#)
+        w.process.stdout.push_byte(255)
+        w.process.stdout.push_str("\"}\n")
+        let buf = Vec.filled<u8>(65536, 0)
+        while !advance(mut w, cfg, mut buf.slice_mut(0, 65536))? {}
+        assert w.process.stdout.is_empty()
+        assert w.client.conn.tx.to_str()?.contains("\"title\":\"�\"")
+    }
+}

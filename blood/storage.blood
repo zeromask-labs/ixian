@@ -1,0 +1,278 @@
+namespace ixian
+
+priv struct Scratch {
+    dir: str = ""
+    lock: i32 = -1
+}
+
+priv fn purge(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() { std.sys.Fs.remove_tree(path) ?? () }
+}
+
+priv fn release(mut s: Scratch) needs { Runtime } {
+    purge(s.dir)
+    Os.close(s.lock)
+    s = Scratch {}
+}
+
+priv fn scratch(root: str) -> Scratch needs { Runtime } fails { Problem } {
+    let dir = "$root/ixian-${uuid()}"
+    std.sys.Fs.create_dir_mode(dir, 448) ?? fail internal("cannot create scratch directory")
+    errdefer purge(dir)
+    let marker = "$dir/.initializing"
+    let lock = Os.lock(marker, 1)
+    if lock < 0 { fail internal("cannot lock scratch directory") }
+    errdefer Os.close(lock)
+    std.sys.Fs.rename(marker, "$dir/.ixian-lease") ?? fail internal("cannot publish scratch lease")
+    Scratch { dir, lock }
+}
+
+priv fn owned(name: str) -> bool {
+    if !name.starts_with("ixian-") { return false }
+    let id = std.Uuid.parse(name[6..name.len()]) ?? return false
+    id.version() == 4 && "ixian-${id.text()}" == name
+}
+
+priv fn sweep(cfg: Config, cache: str, startup: bool) needs { Runtime } {
+    let entries = std.sys.Fs.list(cfg.tmp) ?? return
+    for e in entries {
+        if e.kind != .Dir || !owned(e.name) { continue }
+        let dir = "${cfg.tmp}/${e.name}"
+        if cfg.store.starts_with(dir) || cache.starts_with(dir) { continue }
+        let s = std.sys.Fs.stat(dir) ?? continue
+        if !startup && s.modified.ns / 1000000000 + 3600 > epoch().to_i64() { continue }
+        let lock = Os.lock("$dir/.ixian-lease", 0)
+        if lock >= 0 {
+            purge(dir)
+            Os.close(lock)
+        }
+    }
+}
+
+priv struct Media {
+    path: str = ""
+    name: str = ""
+    mime: str = ""
+    size: u64 = 0
+}
+
+priv fn copy_media(from: str, to: str, size: u64) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).is_ok() { return true }
+    let n = std.sys.Fs.copy_file(from, to) ?? return false
+    n == size
+}
+
+@derive(std.Json)
+priv struct Meta {
+    key: str
+    file: str
+    name: str
+    content_type: str
+    platform: str
+    size: u64
+    created: u64
+    last_used: u64
+}
+
+@derive(Eq, Ord)
+priv struct IndexKey {
+    stamp: u64
+    key: str
+}
+
+priv struct Cache {
+    by_age: std.BTreeSet<IndexKey> = std.BTreeSet.new()
+    by_use: std.BTreeSet<IndexKey> = std.BTreeSet.new()
+    dir: str = ""
+    lock: i32 = -1
+    entries: Map<str, Meta>
+    dirty: Set<str>
+    ttl: u64 = 0
+    budget: u64 = 0
+    bytes: u64 = 0
+    hits: u64 = 0
+    misses: u64 = 0
+    evictions: u64 = 0
+    stamp: u64 = 0
+}
+
+priv fn nullable(n: u64) -> str { if n == 0 { "null" } else { "$n" } }
+
+priv fn stats(c: Cache) -> str {
+    if c.lock < 0 { return r#"{"enabled":false}"# }
+    "{\"enabled\":true,\"entries\":${c.entries.len()},\"bytes\":${c.bytes},\"max_bytes\":${nullable(c.budget)},\"ttl_seconds\":${nullable(c.ttl)},\"hits\":${c.hits},\"misses\":${c.misses},\"evictions\":${c.evictions}}"
+}
+
+priv fn safe_name(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && name != "meta.json" &&
+        !name.contains("/") && !name.contains("\\") && !name.contains("\0")
+}
+
+priv fn valid_file(path: str, size: u64) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return false
+    st.kind == .File && st.len == size && size <= FILE_LIMIT
+}
+
+priv fn expired(m: Meta, ttl: u64, seconds: u64) -> bool {
+    ttl > 0 && seconds > m.created && seconds - m.created > ttl
+}
+
+priv fn discard_entry(mut c: Cache, key: str) needs { Runtime } {
+    let .Some(m) = c.entries.remove(key) else { return }
+    let _ = c.by_use.remove(IndexKey { stamp: m.last_used, key: key.clone() })
+    let _ = c.by_age.remove(IndexKey { stamp: m.created, key: key.clone() })
+    c.bytes -= m.size
+    let _ = c.dirty.remove(key)
+    let dir = "${c.dir}/objects/$key"
+    let tmp = "${c.dir}/staging/ixian-${uuid()}"
+    std.sys.Fs.rename(dir, tmp) ?? return
+    purge(tmp)
+}
+
+priv fn index_entry(mut c: Cache, move m: Meta) {
+    c.bytes += m.size
+    let _ = c.by_age.insert(move IndexKey { stamp: m.created, key: m.key.clone() })
+    let _ = c.by_use.insert(move IndexKey { stamp: m.last_used, key: m.key.clone() })
+    let key = m.key.clone()
+    c.entries.insert(move key, move m)
+}
+
+priv fn trim_cache(mut c: Cache) needs { Runtime } {
+    let seconds = epoch()
+    while c.ttl != 0 {
+        let .Some(first) = c.by_age.first_cloned() else { break }
+        if first.stamp >= seconds || seconds - first.stamp <= c.ttl { break }
+        discard_entry(mut c, first.key)
+        c.evictions += 1
+    }
+    while c.budget > 0 && c.bytes > c.budget {
+        let .Some(first) = c.by_use.first_cloned() else { break }
+        discard_entry(mut c, first.key)
+        c.evictions += 1
+    }
+}
+
+priv fn flush_cache(mut c: Cache) needs { Runtime } {
+    let dirty = std.mem.replace(mut c.dirty, move Set.new())
+    for key in dirty.items_view() {
+        if c.entries.get_view(key) is .Some(m) {
+            std.sys.Fs.write_atomic("${c.dir}/objects/$key/meta.json", std.json.encode(m)) ?? { let _ = c.dirty.insert(key.clone()) }
+        }
+    }
+    trim_cache(mut c)
+}
+
+priv fn clear_cache(mut c: Cache) -> str needs { Runtime } {
+    if c.lock < 0 { return r#"{"enabled":false,"cleared":0}"# }
+    let n = c.entries.len()
+    let bytes = c.bytes
+    while c.entries.len() > 0 {
+        let key = c.entries.keys_view()[0].clone()
+        discard_entry(mut c, key)
+    }
+    "{\"enabled\":true,\"cleared\":$n,\"bytes\":$bytes}"
+}
+
+priv fn load_cache(mut c: Cache, dir: str) needs { Runtime } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = Os.lock("$dir/.ixian-lock", 1)
+    if lock < 0 { fail internal("cache locked") }
+    errdefer Os.close(lock)
+    for path in ["$dir/objects", "$dir/staging"] {
+        std.sys.Fs.make_dir_all(path)?
+        if std.sys.Fs.stat(path)?.kind != .Dir { fail internal("invalid cache directory") }
+    }
+    for e in std.sys.Fs.list("$dir/staging")? {
+        if e.kind == .Dir && owned(e.name) { purge("$dir/staging/${e.name}") }
+    }
+    let files = std.sys.Fs.list("$dir/objects")?
+    c.dir = dir.clone()
+    c.lock = lock
+    for e in files {
+        if e.kind != .Dir || e.name.len() != 64 || !std.enc.is_lower_hex(e.name) { continue }
+        let folder = "$dir/objects/${e.name}"
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$folder/meta.json", 65536) ?? continue
+        let meta = std.json.decode<Meta>(raw.to_str() ?? continue) ?? continue
+        if meta.key != e.name || !safe_name(meta.file) || !safe_name(meta.name) || !platforms().contains(meta.platform) ||
+           meta.content_type.contains("\r") || meta.content_type.contains("\n") ||
+           !valid_file("$folder/${meta.file}", meta.size) { continue }
+        if meta.last_used < 1000000000000 { meta.last_used *= 1000000 }
+        if meta.last_used > std.u64.MAX / 2 { continue }
+        c.stamp = std.num.max(c.stamp, meta.last_used)
+        index_entry(mut c, move meta)
+    }
+    trim_cache(mut c)
+}
+
+priv fn touch(mut c: Cache) -> u64 needs { std.sys.Clock } {
+    c.stamp = std.num.max(c.stamp + 1, epoch() * 1000000)
+    c.stamp
+}
+
+priv fn lookup(mut c: Cache, key: str, platform: str) -> Option<Media> needs { Runtime } {
+    let .Some(m) = c.entries.lookup(key) else { return .None }
+    let path = "${c.dir}/objects/$key/${m.file}"
+    if m.platform != platform || expired(m, c.ttl, epoch()) || !valid_file(path, m.size) {
+        discard_entry(mut c, key)
+        return .None
+    }
+    c.hits += 1
+    let _ = c.by_use.remove(IndexKey { stamp: m.last_used, key: key.clone() })
+    m.last_used = touch(mut c)
+    let _ = c.by_use.insert(move IndexKey { stamp: m.last_used, key: key.clone() })
+    let media = Media { path, name: m.name.clone(), mime: m.content_type.clone(), size: m.size }
+    c.entries.insert(key.clone(), move m)
+    let _ = c.dirty.insert(key.clone())
+    .Some(media)
+}
+
+priv fn publish(mut c: Cache, key: str, platform: str, media: Media) needs { Runtime } fails { std.sys.IoError, Problem } {
+    if key.is_empty() || (c.budget > 0 && media.size > c.budget) { return }
+    let tmp = "${c.dir}/staging/ixian-${uuid()}"
+    std.sys.Fs.create_dir_mode(tmp, 448)?
+    errdefer purge(tmp)
+    let ext = extension(media.name)
+    let file = if ext.is_empty() || ext.len() > 16 { "data.bin" } else { "data.$ext" }
+    if !copy_media(media.path, "$tmp/$file", media.size) { fail internal("cannot stage file") }
+    let meta = Meta {
+        key: key.clone(), file, name: media.name.clone(), content_type: media.mime.clone(),
+        platform: platform.clone(), size: media.size, created: epoch(), last_used: touch(mut c)
+    }
+    std.sys.Fs.write_atomic("$tmp/meta.json", std.json.encode(meta))?
+    let target = "${c.dir}/objects/$key"
+    if std.sys.Fs.exists(target)? {
+        // A corrupt object skipped during rebuild must not block a fresh publication.
+        let stale = "${c.dir}/staging/ixian-${uuid()}"
+        std.sys.Fs.rename(target, stale)?
+        purge(stale)
+    }
+    std.sys.Fs.rename(tmp, target)?
+    index_entry(mut c, move meta)
+    trim_cache(mut c)
+}
+
+priv fn extension(name: str) -> str {
+    let pair = name.rsplit_once(".") ?? return ""
+    lower(pair.after)
+}
+
+test "cache and scratch leases" {
+    provide { Os, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ixian-test")?
+        defer tmp.close_quiet()
+        let cache = Cache { entries: Map.new(), dirty: Set.new() }
+        load_cache(mut cache, tmp.path())?
+        let s = scratch(tmp.path())?
+        let path = "${s.dir}/a.mp4"
+        std.sys.Fs.write_atomic(path, "abcd")?
+        let key = digest("test")
+        publish(mut cache, key, "x", Media { path, size: 4, name: "a.mp4", mime: "video/mp4" })?
+        assert lookup(mut cache, key, "x").is_some()
+        release(mut s)
+        flush_cache(mut cache)
+        assert cache.bytes == 4
+        let _ = clear_cache(mut cache)
+        assert cache.bytes == 0
+        Os.close(cache.lock)
+    }
+}

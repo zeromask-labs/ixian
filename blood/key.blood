@@ -1,0 +1,91 @@
+namespace ixian
+
+priv fn tracking(k: str) -> bool {
+    if k.starts_with("utm_") { return true }
+    match k {
+        "fbclid" | "gclid" | "igshid" | "igsh" | "si" | "feature" | "ref" | "ref_src" | "ref_url" |
+        "s" | "t" | "pp" | "ab_channel" | "twclid" | "mc_cid" | "mc_eid" | "is_from_webapp" |
+        "sender_device" | "share_app_id" | "share_item_id" | "social_sharing" | "_r" | "_t" => true,
+        _ => false,
+    }
+}
+
+priv fn normalize(url: http.Url, host: str, platform: str) -> str {
+    let target = split(url.target, "?")
+    let path = target.before
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let parts = path.split("/")
+    let id = ""
+    if platform == "youtube" && parts.len() > 1 {
+        if host == "youtu.be" || host.ends_with(".youtu.be") { id = decode(parts[1], false) }
+        else if parts.len() > 2 && (parts[1] == "shorts" || parts[1] == "embed" || parts[1] == "live") {
+            id = decode(parts[2], false)
+        }
+    }
+    let result = "https://$platform.com"
+    if url.port != 443 && !(url.port == 80 && url.scheme == http.Scheme.Http) { result.push(":${url.port}") }
+    let params: Vec<str> = []
+    if !id.is_empty() {
+        result.push("/watch")
+        let pair = "v="
+        std.enc.push_percent(mut pair, id, .Form)
+        params.push(move pair)
+    } else {
+        for i in 1..parts.len() {
+            result.push("/")
+            let segment = decode(parts[i], false)
+            let encoded = ""
+            std.enc.push_percent(mut encoded, segment, .Path)
+            result.push(encoded.replace("/", "%2F"))
+        }
+        if path.is_empty() { result.push("/") }
+    }
+    for raw in target.after.split("&") {
+        if raw.is_empty() { continue }
+        let kv = split(raw, "=")
+        let key = decode(kv.before, true)
+        if tracking(lower(key)) || (key == "v" && !id.is_empty()) { continue }
+        let pair = ""
+        std.enc.push_percent(mut pair, key, .Form)
+        pair.push("=")
+        std.enc.push_percent(mut pair, decode(kv.after, true), .Form)
+        params.push(move pair)
+    }
+    if !params.is_empty() {
+        params.sort()
+        result.push("?")
+        result.push(std.text.join(params, "&"))
+    }
+    result
+}
+
+priv fn digest(bytes: [u8]) -> str {
+    let out = ""
+    let hash = std.crypto.sha256(bytes)
+    std.enc.push_hex(mut out, hash, 32)
+    out
+}
+
+// Keep Rust's v2 length-prefixed components and cookie snapshot.
+priv fn cache_key(spec: Spec) -> str {
+    let mode = if spec.audio { "audio" } else { "video" }
+    let compat = if spec.quicktime { "quicktime" } else { "off" }
+    let variant = "$mode:${spec.ext}:${spec.item}:${spec.embed}:${spec.sponsor}:$compat"
+    let cookie = if spec.jar.is_empty() { "anonymous" } else { digest(spec.jar) }
+    let bytes = std.bytes.Bytes.new()
+    let fields = ["ixian-cache-v2", spec.platform.clone(), spec.canonical.clone(), spec.selector.clone(), "download", variant, cookie]
+    for value in fields {
+        bytes.push_u64_be(value.len())
+        bytes.push_str(value)
+    }
+    digest(bytes)
+}
+
+test "share links, overrides and cookies" {
+    let a = parse(parameters("url=https://youtu.be/abc?si=share", false)?, false, Config {})?
+    assert a.canonical == "https://youtube.com/watch?v=abc"
+    let b = parse(json_body(r#"{"url":"https://www.youtube.com/shorts/abc/","embed":[]}"#)?, false, Config {})?
+    assert cache_key(a) == cache_key(b)
+    b.jar = "cookie"
+    assert cache_key(a) != cache_key(b)
+}

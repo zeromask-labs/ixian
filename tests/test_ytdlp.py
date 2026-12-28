@@ -86,6 +86,27 @@ def wait_for(base, path, predicate):
 
 
 class RealDownloader(unittest.TestCase):
+    def test_quicktime_transcode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video = root / "source.mp4"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=5",
+                "-t", "1", "-c:v", "mpeg4", str(video),
+            ], check=True)
+            with fixture_server(video.read_bytes()) as server, serve(
+                root, wrapper(server.server_port)
+            ) as base:
+                server.finish_transfer.set()
+                data = request(base, "/download", {
+                    "url": URL, "format": "b", "compatibility": "quicktime",
+                })
+                codec = subprocess.check_output([
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=codec_name", "-of", "csv=p=0", "pipe:0",
+                ], input=data)
+                self.assertEqual(codec.strip(), b"h264")
+
     def test_audio_only_downloads(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

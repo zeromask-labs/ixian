@@ -6,3 +6,5 @@ target
 *.cookies.txt
 shortcut
 __pycache__
+blood/.blood
+blood/ixian

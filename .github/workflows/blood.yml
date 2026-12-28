@@ -1,0 +1,30 @@
+name: Blood
+
+on:
+  pull_request:
+    paths:
+      - 'blood/**'
+      - 'tests/**'
+      - 'yt-dlp-plugins/**'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/blood.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  loopback:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run Blood tests and build the image
+        run: docker build --target blood -t ixian-blood .
+      - name: Run API and media tests without external network access
+        run: |
+          docker run --rm --init --network none -e IXIAN_TEST_BLOOD=1 \
+            -v "$PWD/tests:/app/tests:ro" -e IXIAN_BINARY=/usr/local/bin/ixian \
+            ixian-blood /opt/yt-dlp/bin/python -m unittest discover -s tests -v
