@@ -1,5 +1,7 @@
 namespace ixian
 
+priv const IXIAN_VERSION: str = "1.1.1"
+
 priv fn authorize(token: str, supplied: str) fails { Problem } {
     if !token.is_empty() && !std.crypto.ct_eq(token, supplied) {
         fail Problem { code: 401, message: "missing or invalid bearer token (IXIAN_TOKEN)" }
@@ -10,7 +12,7 @@ priv fn health(s: Server) -> str needs { Runtime } {
     let free = Os.space(s.cfg.tmp)
     let disk = if free < 0 { "null" } else { "$free" }
     let bytes = if s.cache.lock < 0 { "null" } else { "${s.cache.bytes}" }
-    "{\"status\":\"ok\",\"version\":\"1.1.1\",\"ytdlp_version\":${std.json.encode(s.version)},\"active_jobs\":${s.active},\"cache_bytes\":$bytes,\"disk_free_bytes\":$disk,\"uptime_seconds\":${(now() - s.started) / 1000}}"
+    "{\"status\":\"ok\",\"implementation\":\"blood\",\"version\":\"$IXIAN_VERSION\",\"ytdlp_version\":${std.json.encode(s.version)},\"active_jobs\":${s.active},\"cache_bytes\":$bytes,\"disk_free_bytes\":$disk,\"uptime_seconds\":${(now() - s.started) / 1000}}"
 }
 
 priv fn conflict(status: str) -> Problem { Problem { code: 409, message: "job is $status" } }

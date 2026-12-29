@@ -2,72 +2,49 @@
 
 ## Architecture
 
-- The [Blood implementation](blood.md) lives in [`blood/`](../blood/). Both servers use the same Python loopback tests and benchmark fixtures. Set `IXIAN_BINARY` to an absolute executable path to override the Rust binary in those tests.
-- `src/main.rs` starts the service and coordinates shutdown. HTTP routes live in `src/api/`. The request, cookies and jobs modules handle validation, credential resolution and queueing. Both download paths use the executor in `src/download/`, the disk index in `src/cache/` and scratch leases in `src/scratch.rs`.
+The server lives in [blood/](../blood/). [main.blood](../blood/main.blood)
+loads configuration and starts the [event loop](../blood/server.blood).
+Requests share a [job queue](../blood/jobs.blood) and a [disk cache](../blood/storage.blood).
+[process.blood](../blood/process.blood) drives yt-dlp and ffmpeg via a small
+[POSIX adapter](../blood/posix.c). See [implementation details and benchmarks](blood.md).
 
-Requirements and configuration are in [Deployment & configuration](deployment.md).
+## Build and test
 
-## Tests
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-```
-
-The Rust suite uses local process stubs to cover the HTTP contract, subprocess cleanup,
-queueing, shared downloads, cache recovery and eviction, and scratch ownership.
-
-### Deterministic tests with tear
-
-`cargo test` includes the [properties](../src/tear_props.rs) for URL normalization, cache
-keys, cookies, requests and configuration. They use seed 42 by default. To run just
-these tests or explore more inputs, use
+Install the [native dependencies](deployment.md#requirements). From the repository root run
 
 ```sh
-cargo test --locked --bin ixian tear_props
-PBT_SEED=11 PBT_MAX_RUNS=1000 cargo test --locked --bin ixian tear_props
+(cd blood && blood pkg fetch && blood test && blood check && blood lint \
+  && blood build --release --opt s --lto full -o ixian)
+./blood/ixian
 ```
 
-For a failure, copy the printed `PBT_REPLAY=...` command to replay that property alone.
-tear saves failures in `.tear-failures/`.
-
-The [Rust host](../src/jobs/tear.rs) runs separately through the [tear CLI](https://github.com/anomalyco/tear).
-Install the version pinned in Cargo and run both models as CI does.
-
-```sh
-cargo install --locked --git https://github.com/anomalyco/tear --tag v0.4.0 tear-cli
-./scripts/test-tear
-```
-
-The script builds the test binary and selects its ignored host entry. By default it
-runs 200 trials per model with seed 42 and `--schedule random`. Arguments replace
-those defaults. To explore other schedules or replay a reported token, use
-
-```sh
-./scripts/test-tear --test jobs --seeds 3..5 --runs 200 --max-steps 25 --schedule pct
-./scripts/test-tear --test single-flight --replay '<tpbt1_token>' --twice
-```
-
-- `jobs` checks queue positions, progress, completion notifications, cancellation,
-  deadlines and the shared download limit.
-- `single-flight` adds a temporary disk cache and a spare slot. It checks that one
-  producer serves matching jobs and synchronous callers, and that a waiter retries
-  after failure, cancellation, timeout or an oversized result.
-
-tear orders up to three actions per round. Workers run on a single Tokio thread with
-paused time. The host identifies jobs by submission order and controls yt-dlp at the
-process boundary. Neither model launches media tools or contacts a platform.
+The server uses the repository's `yt-dlp-plugins` directory by default. Stop it with Ctrl+C.
+For the edit loop, `cd blood` and run `blood test`. Rebuild before running integration tests.
 
 ### Loopback and plugin tests
 
-Run the Python tests with the pinned yt-dlp version in an isolated environment using [uv](https://docs.astral.sh/uv/).
+The Python suite starts `blood/ixian` on temporary loopback ports. Set `IXIAN_BINARY`
+to an absolute executable path to test a specific build. Use [uv](https://docs.astral.sh/uv/)
+to install the pinned yt-dlp release in an isolated environment.
 
 ```sh
-cargo build --locked --bin ixian
 version=$(sed -n 's/^ARG YTDLP_VERSION=//p' Dockerfile)
-uv run --no-project --isolated --with "yt-dlp==$version" python -m unittest discover -s tests -v
+uv run --python 3.12 --no-project --isolated --with "yt-dlp==$version" \
+  python -m unittest discover -s tests -v
 ```
+
+To run the same tests inside the default image, as CI does on both native architectures, use
+
+```sh
+docker build -t ixian:test .
+docker run --rm --init --network none \
+  -v "$PWD/tests:/app/tests:ro" -e IXIAN_BINARY=/usr/local/bin/ixian \
+  ixian:test /opt/yt-dlp/bin/python -m unittest discover -s tests -v
+```
+
+The [API tests](../tests/test_api.py) exercise the public HTTP contract, including
+an object written by the previous Rust release, queue order, cancellation of shared
+downloads, job expiry, child cleanup, cookie isolation and cache eviction.
 
 The integration tests substitute a loopback URL after validation, run yt-dlp with the
 server's real arguments, pause a transfer to verify progress, and compare the returned
@@ -76,10 +53,21 @@ and ffprobe to verify each audio download contains only the requested audio trac
 The plugin tests use local URL and certificate fixtures. No platform access or
 credentials are required.
 
+### Release and Shortcut checks
+
+The [Apple Shortcut generator](../tools/shortcut/) is a separate Rust tool.
+Only building or testing this tool requires Cargo. Run the release safeguards
+and generator tests from the repository root.
+
+```sh
+uv run --python 3.12 --no-project --isolated python scripts/test_release.py -v
+(cd tools/shortcut && cargo fmt --all -- --check \
+  && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
+```
+
 ### Cache benchmark
 
 ```sh
-cargo build --release --locked --bin ixian
 python3 tests/bench_cache.py --samples 9 --entries 0 250 1000 3000
 ```
 

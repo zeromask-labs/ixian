@@ -1,4 +1,4 @@
-"""Black-box contract shared by the Rust and Blood servers. No network media."""
+"""Black-box tests for the Ixian server. No network media."""
 
 import json
 import os
@@ -33,6 +33,7 @@ echo "$2" >> "$HOME/calls"
 case "$2" in
   */blocked) echo 'HTTP Error 429' >&2; exit 1 ;;
   */slow) sleep 5 ;;
+  */gated) while [ ! -f "$HOME/release" ]; do sleep 0.02; done ;;
   */orphan) sleep 20 >/dev/null & echo $! > "$HOME/child" ;;
   */timeout) sleep 20 & echo $! > "$HOME/child"; wait ;;
   */shared) sleep 0.3 ;;
@@ -81,6 +82,14 @@ class Api(unittest.TestCase):
     def server(self, **settings):
         return serve(self.root, STUB, cache=self.cache, settings=settings)
 
+    def test_health_identifies_blood(self):
+        with self.server() as base:
+            health = request(base, "/healthz")
+            self.assertEqual(health["implementation"], "blood")
+            self.assertEqual(health["status"], "ok")
+            self.assertEqual(health["ytdlp_version"], "fixture")
+            self.assertRegex(health["version"], r"^\d+\.\d+\.\d+$")
+
     def test_validation_metadata_and_soft_errors(self):
         with self.server() as base:
             for body in [
@@ -123,6 +132,23 @@ class Api(unittest.TestCase):
             stats = request(base, "/cache/stats")
             self.assertEqual((stats["entries"], stats["hits"]), (4, 4))
 
+    def test_reads_pre_migration_cache_without_downloading(self):
+        # Object and key written by the Rust server for https://youtu.be/fixture?si=share.
+        key = "b1a06eaaa3021e1df90135ed8bcc796a590ff92feb880fc83c28fd93552a3945"
+        obj = self.cache / "objects" / key
+        obj.mkdir(parents=True)
+        now = int(time.time())
+        (obj / "meta.json").write_text(json.dumps({
+            "key": key, "file": "data.mp4", "name": "example.mp4", "size": 1,
+            "content_type": "video/mp4", "platform": "youtube",
+            "created": now, "last_used": now * 1_000_000,
+        }))
+        (obj / "data.mp4").write_bytes(b"a")
+        with self.server() as base:
+            self.assertEqual(request(base, GET), b"a")
+            self.assertEqual(request(base, "/cache/stats")["hits"], 1)
+            self.assertFalse((self.root / "calls").exists())
+
     def test_range_conditional_restart_and_lru(self):
         with self.server(CACHE_MAX_BYTES="16") as base:
             status, headers, data = call(base, GET)
@@ -157,7 +183,6 @@ class Api(unittest.TestCase):
         with self.server() as base:
             self.assertEqual(request(base, "/cache/stats")["entries"], 1)
 
-    @unittest.skipUnless(os.environ.get("IXIAN_TEST_BLOOD"), "Blood cache cleanup")
     def test_shutdown_during_cache_clear(self):
         populate(self.cache, 1000)
         with server_process(self.root, STUB, cache=self.cache) as (base, process):
@@ -209,6 +234,60 @@ class Api(unittest.TestCase):
             self.assertEqual(call(base, path + "/file", Range="bytes=-3")[2], b"nts")
             self.assertEqual(len((self.root / "calls").read_text().splitlines()), 1)
             self.assertEqual(call(base, path, "DELETE")[0], 409)
+
+    def test_cancelling_a_shared_job_releases_only_its_own_work(self):
+        with self.server(MAX_CONCURRENT="1") as base:
+            def submit():
+                return "/jobs/" + request(base, "/jobs", {"url": "https://youtu.be/gated"})["id"]
+
+            calls = self.root / "calls"
+            producer = submit()
+            wait_until(calls.exists)
+            cancelled, next_job, follower = submit(), submit(), submit()
+            self.assertEqual(call(base, cancelled, "DELETE")[2]["status"], "cancelled")
+            self.assertEqual(request(base, producer)["status"], "running")
+            self.assertEqual(request(base, next_job)["position"], 1)
+            self.assertEqual(call(base, producer, "DELETE")[2]["status"], "cancelled")
+            wait_until(lambda: len(calls.read_text().splitlines()) == 2)
+            self.assertEqual(request(base, next_job)["status"], "running")
+            self.assertEqual(request(base, follower)["position"], 1)
+            (self.root / "release").touch()
+            for path in (next_job, follower):
+                wait_until(lambda: request(base, path)["status"] == "done")
+                self.assertEqual(request(base, path + "/file"), b"contents")
+            self.assertEqual(len(calls.read_text().splitlines()), 2)
+            self.assertEqual(request(base, "/healthz")["active_jobs"], 0)
+            self.assertEqual(request(base, "/cache/stats")["hits"], 1)
+
+    def test_expired_job_leaves_cache_and_removes_private_files(self):
+        with self.server(JOB_TTL_MS="500") as base:
+            body = {**BODY, "youtube_cookies": "sid=fixture"}
+            path = "/jobs/" + request(base, "/jobs", body)["id"]
+            wait_until(lambda: request(base, path)["status"] == "done")
+            self.assertEqual(request(base, path + "/file"), b"contents")
+            scratch = self.root / "ixian-work"
+            self.assertFalse(list(scratch.rglob("cookies.txt")))
+            wait_until(lambda: call(base, path)[0] == 404)
+            self.assertEqual(call(base, path + "/file")[0], 404)
+            self.assertFalse(list(scratch.iterdir()))
+            self.assertEqual(request(base, "/download", body), b"contents")
+            self.assertEqual(request(base, "/cache/stats")["hits"], 1)
+
+    def test_cookie_limits_and_failed_replacement_preserve_existing_session(self):
+        with self.server() as base:
+            path = "/cookies/instagram"
+            self.assertEqual(call(base, path, "PUT", "sessionid=fixture")[0], 200)
+            jar = self.root / "ixian-cookies/instagram.txt"
+            original = jar.read_bytes()
+            for invalid in ("csrftoken=x", ".instagram.com\tTRUE\t/\tTRUE\t1\tsessionid\tx"):
+                self.assertEqual(call(base, path, "PUT", invalid)[0], 400)
+                self.assertEqual(jar.read_bytes(), original)
+            large = {**BODY, "youtube_cookies": "sid=" + "a" * 262144}
+            for route in ("/download", "/jobs", "/info"):
+                self.assertEqual(call(base, route, "POST", large)[0], 413)
+            jar.write_bytes(b"a" * 1048577)
+            self.assertEqual(call(base, "/jobs", "POST", {"url": "https://instagram.com/p/1"})[0], 413)
+            self.assertFalse((self.root / "calls").exists())
 
     def test_queue_limit_and_cancellation(self):
         with self.server(MAX_CONCURRENT="1", MAX_QUEUE="1") as base:

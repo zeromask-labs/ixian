@@ -238,3 +238,62 @@ priv fn parse(obj: std.json.Value, info: bool, cfg: Config) -> Spec fails { Prob
     }
     spec
 }
+
+test "platform overrides cannot widen the host allowlist" {
+    for name in platforms() {
+        let cfg = Config {}
+        let matching = parameters("platform=$name&url=https://www.$name.com/post", false)?
+        assert parse(matching, false, cfg)?.platform == name
+        for host in ["$name.com.invalid", "other$name.com", "localhost"] {
+            let query = parameters("platform=$name&url=https://$host/post", false)?
+            assert (try parse(query, false, cfg)).is_err()
+        }
+        for other in platforms() {
+            if other == name { continue }
+            let query = parameters("platform=$name&url=https://$other.com/post", false)?
+            assert (try parse(query, false, cfg)).is_err()
+        }
+    }
+}
+
+test "query and JSON presets have the same selector and cache identity" {
+    for quality in ["best", "1080", "720", "480", "data"] {
+        for container in ["mp4", "webm"] {
+            let query = "url=https://youtu.be/clip&quality=$quality&container=$container&item=2&embed=metadata,subs&timeoutMs=250"
+            let obj = json_body("{\"url\":\"https://youtu.be/clip\",\"quality\":\"$quality\",\"container\":\"$container\",\"item\":2,\"embed\":[\"subs\",\"metadata\"],\"timeout_ms\":250}")?
+            let a = parse(parameters(query, false)?, false, Config {})?
+            let b = parse(obj, false, Config {})?
+            assert a.timeout == 250 && a.timeout == b.timeout
+            assert a.item == 2 && a.embed == "sm" && a.ext == container
+            assert a.selector == b.selector && cache_key(a) == cache_key(b)
+        }
+    }
+}
+
+test "explicit selectors and audio ignore redundant video choices" {
+    let base = "url=https://x.com/clip"
+    for extra in ["format=b", "mode=audio", "mode=audio&audio_format=mp3"] {
+        let a = parse(parameters("$base&$extra", false)?, false, Config {})?
+        let b = parse(parameters("$base&$extra&quality=480&inline=1", false)?, false, Config {})?
+        assert cache_key(a) == cache_key(b)
+        let other = parse(parameters("$base&$extra&item=2", false)?, false, Config {})?
+        assert cache_key(a) != cache_key(other)
+        if a.audio {
+            let c = parse(parameters("$base&$extra&container=webm&compatibility=quicktime", false)?, false, Config {})?
+            assert !c.quicktime && cache_key(a) == cache_key(c)
+        }
+    }
+}
+
+test "info and download requests respect the same timeout bounds" {
+    for info in [true, false] {
+        for key in ["timeoutMs", "timeout_ms"] {
+            let base = "url=https://x.com/post&$key="
+            for bad_ms in ["", "-1", "0", "600001", "invalid"] {
+                let query = parameters("$base$bad_ms", info)?
+                assert (try parse(query, info, Config {})).is_err()
+            }
+            assert parse(parameters("${base}600000", info)?, info, Config {})?.timeout == 600000
+        }
+    }
+}

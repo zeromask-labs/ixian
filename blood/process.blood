@@ -384,3 +384,37 @@ test "info skips unselected data, honors escaped keys and validates the whole do
         assert err.code == 502
     }
 }
+
+test "download command keeps the URL last and passes media options separately" {
+    let query = "url=https://x.com/post&embed=metadata,thumbnail,subs&sponsorblock=mark&item=3"
+    let cfg = Config { plugin: "plugin directory" }
+    let spec = parse(parameters(query, false)?, false, cfg)?
+    let args = command(cfg, spec, "work", false)
+    let flags = args.as_slice()
+    assert flags[flags.len() - 2] == "--" && flags[flags.len() - 1] == spec.url
+    let pairs = "\n"
+    for flag in flags {
+        pairs.push(flag)
+        pairs.push("\n")
+    }
+    for option in ["--no-playlist", "--embed-metadata", "--embed-thumbnail", "--embed-subs"] {
+        assert pairs.contains("\n$option\n")
+    }
+    for pair in ["--playlist-items\n3", "--plugin-dirs\nplugin directory", "--sponsorblock-mark\nall",
+        "--socket-timeout\n10", "--retries\n3", "--max-filesize\n2147483648"] {
+        assert pairs.contains("\n$pair\n")
+    }
+}
+
+test "classify downloader errors before deciding whether to retry" {
+    assert classify("unsupported url") == 400
+    assert classify("login required") == 401
+    assert classify("members-only") == 403
+    assert classify("video unavailable") == 404
+    assert classify("too many requests") == 429
+    assert classify("not available in your country") == 451
+    assert classify("unexpected output") == 502
+    assert classify("connection timed out") == 504
+    assert retry_with_hls("Requested format is not available")
+    assert !retry_with_hls("HTTP Error 429: Requested format is not available")
+}

@@ -12,7 +12,7 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+BINARY = ROOT / "blood" / "ixian"
 _client = threading.local()
 
 
@@ -30,14 +30,13 @@ def request(base, path, body=None):
 
 
 @contextmanager
-def serve(root, downloader, *, cache=None, profile="debug", binary=None, settings=None):
-    with server_process(root, downloader, cache=cache, profile=profile,
-                        binary=binary, settings=settings) as (base, _):
+def serve(root, downloader, *, cache=None, binary=None, settings=None):
+    with server_process(root, downloader, cache=cache, binary=binary, settings=settings) as (base, _):
         yield base
 
 
 @contextmanager
-def server_process(root, downloader, *, cache=None, profile="debug", binary=None, settings=None):
+def server_process(root, downloader, *, cache=None, binary=None, settings=None):
     """Run on loopback with isolated scratch, cache, cookies and yt-dlp settings."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -56,10 +55,11 @@ def server_process(root, downloader, *, cache=None, profile="debug", binary=None
         "IXIAN_COOKIE_DIR": str(root / "ixian-cookies"),
         "YTDLP_PATH": str(executable),
         "YTDLP_PLUGIN_DIR": str(root / "no-plugins"),
-        "RUST_LOG": "warn",
+        "IXIAN_LOG": "warn",
+        "RUST_LOG": "warn",  # Historical binaries used by compare.py
     }
     env.update(settings or {})
-    binary = binary or os.environ.get("IXIAN_BINARY") or TARGET / profile / "ixian"
+    binary = binary or os.environ.get("IXIAN_BINARY") or BINARY
     with subprocess.Popen([binary], env=env) as process:
         try:
             deadline = time.monotonic() + 15

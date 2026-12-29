@@ -1,5 +1,5 @@
 /target
-/.tear-failures/
+/tools/shortcut/target/
 *.shortcut
 node_modules/
 __pycache__/

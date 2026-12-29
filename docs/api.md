@@ -162,7 +162,7 @@ Clearing the cache leaves completed jobs available until their own expiry.
 Each process needs its own `IXIAN_CACHE_DIR`. If the directory is locked by another
 instance or cannot be opened, ixian logs a warning and continues with caching disabled.
 At startup it scans valid objects once and builds the size, creation time and LRU indexes.
-Hits update recency in memory. A background task persists changes every 30 seconds and
+Hits update recency in memory. The server flushes changes every 30 seconds and
 on graceful shutdown. A crash can lose recent touches. `CACHE_TTL` is measured from
 creation. Expired objects are rejected on lookup and pruned during maintenance.
 `CACHE_MAX_BYTES` limits indexed media bytes. Oversized files bypass the cache.
@@ -183,6 +183,7 @@ platform checks.
 ```json
 {
   "status": "ok",
+  "implementation": "blood",
   "version": "1.1.1",
   "ytdlp_version": "2026.12.12",
   "active_jobs": 0,
@@ -192,6 +193,7 @@ platform checks.
 }
 ```
 
+`implementation` identifies the running server after an upgrade.
 `ytdlp_version` is checked once at startup with a five-second timeout. It stays `null`
 if the probe fails. Restart the server to refresh it after upgrading yt-dlp.
 `cache_bytes` comes from the in-memory index and is `null` when the cache is disabled.
@@ -209,11 +211,11 @@ if the probe fails. Restart the server to refresh it after upgrading yt-dlp.
 | --- | --- |
 | concurrent downloads | `4` (`MAX_CONCURRENT`, sync and jobs combined; excess sync requests return `429`, extra jobs wait) |
 | job queue | `32` (`MAX_QUEUE`; extra `POST /jobs` requests return `429`) |
-| request timeout | `600000` ms (`MAX_TIMEOUT_MS`; larger values return `400`) |
-| cookie parameter | `256 KiB` (`MAX_COOKIE_BYTES`) |
-| stored cookie file | `1 MiB` (`MAX_STORED_COOKIE_BYTES`) |
-| captured stderr | `64 KiB` (`MAX_STDERR_BYTES`) |
-| output file | `2 GiB` (`MAX_FILESIZE`, also passed to yt-dlp as `--max-filesize`) |
+| request timeout | `600000` ms (larger values return `400`) |
+| cookie parameter | `256 KiB` |
+| stored cookie file | `1 MiB` |
+| captured stderr | `64 KiB` |
+| output file | `2 GiB` (also passed to yt-dlp as `--max-filesize`) |
 | request body | `16 MiB` |
 
 yt-dlp runs with `--socket-timeout 10` and `--retries 3`. The URL is passed after

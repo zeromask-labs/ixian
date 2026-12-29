@@ -24,7 +24,7 @@ Export cookies for a logged-in session as a Netscape file, for example with the 
 
 ```sh
 mkdir -p ~/.ixian-cookies && chmod 700 ~/.ixian-cookies
-IXIAN_COOKIE_DIR=~/.ixian-cookies cargo run --release
+IXIAN_COOKIE_DIR=~/.ixian-cookies ./blood/ixian
 
 # copy an export into place, or upload it (atomic replace)
 cp ~/Downloads/www.youtube.com_cookies.txt ~/.ixian-cookies/youtube.txt

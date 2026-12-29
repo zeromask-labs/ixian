@@ -7,16 +7,19 @@ by the master-only `release` GitHub environment) can publish.
 
 ## Routine server / yt-dlp release (no Mac required)
 
-When `src/bin/build-shortcut.rs` has not changed since the previous stable tag,
+When `tools/shortcut/build-shortcut.rs` has not changed since the previous stable tag,
 CI automatically carries forward and re-verifies the signed `ixian.shortcut`
 from the latest published release.
 
-1. In a PR, bump `version` in `Cargo.toml` and `Cargo.lock` to a new stable
-   `X.Y.Z`. Optionally add curated Markdown bullets in
+1. In a PR, bump `version` in `blood/package.blood` and `IXIAN_VERSION` in
+   `blood/server.blood` to the same new stable `X.Y.Z`. The release plan reads the
+   package version and the image check compares it with `/healthz`.
+   Optionally add curated Markdown bullets in
    `.github/releases/vX.Y.Z.md` — if omitted, GitHub auto-generates release
    notes from merged PRs.
-2. PR CI runs Rust, Tear, release safeguards, and loopback tests; `Release`
-   also builds and smoke-tests the native `linux/amd64` image.
+2. PR CI runs the Blood and loopback suites on both architectures, plus
+   release safeguards and Apple Shortcut tests. `Release` also builds and
+   smoke-tests the native `linux/amd64` image and checks that it serves Blood.
 3. After squash-merging to `master`, rehearse the full dual-arch (`amd64` +
    `arm64`) build and OCI assembly:
 
@@ -30,9 +33,9 @@ from the latest published release.
    gh workflow run release.yml --ref master -f dry_run=false
    ```
 
-## When `src/bin/build-shortcut.rs` changed (Mac signing handoff)
+## When `tools/shortcut/build-shortcut.rs` changed (Mac signing handoff)
 
-If `src/bin/build-shortcut.rs` changed since the previous stable tag, live
+If `tools/shortcut/build-shortcut.rs` changed since the previous stable tag, live
 publication refuses to proceed without a freshly signed Shortcut from a
 signed-in Mac:
 
@@ -74,8 +77,9 @@ signed-in Mac:
   gh workflow run release.yml --ref master -f recover_tag=v1.1.1 -f dry_run=false
   ```
 
-  Recovery verifies the published stable tag and Cargo version, retests any
+  Recovery verifies the published stable tag and package version, retests any
   existing digest (or rebuilds from the tagged commit), repairs missing full
   tags, and never rolls back `latest` or minor aliases for older versions.
+  Tags from before the migration read the version from their original Cargo manifest.
 
 Run `python3 scripts/test_release.py -v` for offline safeguard tests.

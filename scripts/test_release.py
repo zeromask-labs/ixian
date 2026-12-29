@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+from subprocess import CompletedProcess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,10 +24,18 @@ def signed_shortcut_bytes():
 
 
 class Safeguards(unittest.TestCase):
+    def test_blood_version_and_legacy_image_recovery(self):
+        with patch("release.run", side_effect=["blood/package.blood", 'Package {\n    version: "1.2.0"\n}']) as run:
+            self.assertEqual(release.version_at(SHA), "1.2.0")
+            self.assertEqual(run.call_args.args[-1], f"{SHA}:blood/package.blood")
+        with patch("release.run", side_effect=["", '[package]\nversion="1.1.1"']) as run:
+            self.assertEqual(release.version_at(SHA), "1.1.1")
+            self.assertEqual(run.call_args.args[-1], f"{SHA}:Cargo.toml")
+
     def test_only_stable_versions(self):
         for version in ["1.0", "v1.0.0", "1.0.0-beta", "01.2.3", "1.0.0+build"]:
             with self.subTest(version=version), self.assertRaises(SystemExit):
-                with patch("release.run", return_value=f'[package]\nversion="{version}"'):
+                with patch("release.run", side_effect=["blood/package.blood", f'version: "{version}"']):
                     release.version_at(SHA)
 
     def test_notes_validation_and_fallback(self):
@@ -77,6 +86,27 @@ class Safeguards(unittest.TestCase):
         with patch("images.run", return_value=json.dumps([info])) as run, self.assertRaises(SystemExit):
             images.smoke("amd64", [DIGEST], "1.2.0", SHA)
         self.assertEqual(run.call_count, 1)
+
+    def test_release_requires_blood_but_can_recover_pre_migration_images(self):
+        labels = {"org.opencontainers.image.revision": SHA, "org.opencontainers.image.version": "v1.1.1"}
+        info = dict(Id=DIGEST, Architecture="arm64", Os="linux", Config={"Labels": labels})
+        health = {"status": "ok", "version": "1.1.1", "ytdlp_version": "fixture"}
+
+        def verify(recovery=""):
+            result = CompletedProcess([], 0, stdout=json.dumps(health))
+            with patch.dict(os.environ, RECOVER_TAG=recovery), patch(
+                "images.run", side_effect=[json.dumps([info]), "container", "localhost:3000", ""]
+            ) as run, patch("images.subprocess.run", return_value=result):
+                try:
+                    images.smoke("arm64", [DIGEST], "1.1.1", SHA)
+                finally:
+                    self.assertEqual(run.call_args.args, ("docker", "rm", "-f", "container"))
+
+        with self.assertRaisesRegex(SystemExit, "Blood server"):
+            verify()
+        verify("v1.1.1")
+        health["implementation"] = "blood"
+        verify()
 
     def test_mismatched_attestation(self):
         image = dict(platform=dict(os="linux", architecture="arm64"), digest=DIGEST)
@@ -175,7 +205,7 @@ class Publication(unittest.TestCase):
 
     def test_changed_shortcut_requires_mac_handoff(self):
         os.environ["SHORTCUT_SHA256"] = ""
-        self.shortcut_diff = "src/bin/build-shortcut.rs"
+        self.shortcut_diff = "tools/shortcut/build-shortcut.rs"
         with self.assertRaisesRegex(SystemExit, "stage-shortcut"):
             release.publish()
         self.assertFalse(self.writes)

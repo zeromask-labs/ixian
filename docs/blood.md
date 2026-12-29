@@ -1,34 +1,22 @@
 # Ixian in Blood
 
-The [Blood server](../blood/main.blood) is a standalone implementation of the
-[HTTP API](api.md). It starts yt-dlp, ffmpeg and ffprobe directly. It shares the
-Python extractor plugins, clients and on-disk cache format with the Rust build.
-The published image, Compose and Apple Shortcut tooling still use Rust.
+The [Ixian server](../blood/main.blood) implements the [HTTP API](api.md)
+in Blood. It starts yt-dlp, ffmpeg and ffprobe directly. The Python extractor
+plugins, clients and on-disk cache format carry over from the previous Rust
+release. Rust remains only in the [Apple Shortcut generator](apple-shortcut.md).
 
 ## Run locally
 
-Use the Docker target to build the compiler-pinned version and run its unit tests.
-
 ```sh
-docker build --target blood -t ixian-blood .
-docker run --rm --init -p 127.0.0.1:3000:3000 ixian-blood
+docker compose up --build --wait
+curl -fsS http://127.0.0.1:3000/healthz
 ```
 
-For a native build, install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26),
-Clang 16 or newer and the [media tools](deployment.md#requirements). Run from the
-repository root so the default relative plugin directory resolves.
-
-```sh
-(cd blood && blood pkg fetch && blood test && blood check && blood lint \
-  && blood build --release --opt s --lto full -o ixian)
-./blood/ixian
-```
-
-Use the [same environment variables](deployment.md#config-env) as the Rust server.
-Keep this experimental build on loopback. Blood and its HTTP and cryptography
-libraries are pre-alpha. The Docker target uses the same media runtime as Rust.
-Both programs take an exclusive lock on the cache. Use separate cache directories
-when running them simultaneously. Restarting either server loses the job registry.
+See [native builds and upgrades](deployment.md) and [testing](development.md).
+Blood 0.0.26 is pre-alpha and its cryptography libraries are unaudited.
+Keep the service on loopback or behind an authenticated reverse proxy.
+The process holds an exclusive lock on its cache. Use separate directories
+for simultaneous instances. Restarting clears the in-memory job registry.
 
 ## Implementation and limits
 
@@ -70,11 +58,12 @@ when running them simultaneously. Restarting either server loses the job registr
   staged batch. Any untouched objects remain available on restart.
   Cross-volume copies, metadata flushes and slow filesystem calls can still
   delay requests. Keep scratch and cache on the same volume for hard links.
-- Request logging checks for `info` in `RUST_LOG`, omits query strings and
-  escapes terminal control characters. It does not interpret Rust tracing filters.
-- The shared tests cover public behavior. Rust's internal unit and tear models
-  still exercise Rust only. Uncommon URL encodings, error wording and MIME
-  types outside the main formats can differ.
+- Request logging checks for `info` in `IXIAN_LOG` and falls back to the
+  legacy `RUST_LOG` setting. It omits query strings and escapes terminal
+  controls. Rust tracing filter syntax is unsupported.
+- The [loopback suite](development.md#loopback-and-plugin-tests) exercises the
+  packaged service. Uncommon URL encodings, error wording and MIME types
+  outside the main formats can differ from earlier Rust releases.
 
 ## Blood 0.0.26 executable size and performance
 
@@ -88,7 +77,7 @@ depend on which change was added first. For these incremental builds the
 output name was always `ixian`, which changed the baseline by 11 bytes.
 
 Reusing the validated URL and reading metadata directly from bytes brought the
-executable to 1,235,874 bytes at the original settings. The Docker target and
+executable to 1,235,874 bytes at the original settings. The Dockerfile and
 native build instructions use `--opt s --lto full` to optimize for size and
 allow optimization across modules. This reduced the macOS binary to 901,490
 bytes, 34.9% smaller than the first feature build. The original source at
@@ -180,6 +169,7 @@ Omit `--load-requests` to run without ApacheBench.
 ```sh
 mkdir -p target
 baseline=$(mktemp -d "$PWD/target/baseline.XXXXXX")
+git fetch origin refs/pull/16/head
 git archive 64e5d24 blood | tar -x -C "$baseline"
 (cd "$baseline/blood" && blood pkg fetch && blood build --release -o ../../ixian-v26-before)
 (cd blood && blood pkg fetch \
@@ -250,8 +240,9 @@ The command makes six real downloads. To test a configured route, add
 `-e IXIAN_YOUTUBE_PROXY` to pass the host variable to Docker.
 
 ```sh
+docker build -t ixian .
 docker run --rm --init -v "$PWD/tests:/app/tests:ro" \
-  -e IXIAN_BINARY=/usr/local/bin/ixian ixian-blood \
+  -e IXIAN_BINARY=/usr/local/bin/ixian ixian \
   /opt/yt-dlp/bin/python tests/bench_youtube.py "$VIDEO_URL"
 ```
 
@@ -287,20 +278,19 @@ the language from the event loop, file transfer and runtime choices.
 
 ## Reproduce the comparison
 
-Build the native binary above, then run these commands from the repository root.
+Build the [current native binary](deployment.md#run). The Rust baseline comes
+from Git history and requires Cargo only for this comparison. With a full
+checkout, run these commands from the repository root.
 
 ```sh
-cargo build --release --locked --bin ixian
+mkdir -p target
+baseline=$(mktemp -d "$PWD/target/rust.XXXXXX")
+git archive 81d1fee Cargo.toml Cargo.lock src | tar -x -C "$baseline"
+cargo build --manifest-path "$baseline/Cargo.toml" --target-dir "$baseline/target" --release --locked --bin ixian
 version=$(sed -n 's/^ARG YTDLP_VERSION=//p' Dockerfile)
-for binary in "$PWD/target/release/ixian" "$PWD/blood/ixian"; do
-  blood_tests=""
-  if [ "$binary" = "$PWD/blood/ixian" ]; then blood_tests=1; fi
-  IXIAN_TEST_BLOOD="$blood_tests" IXIAN_BINARY="$binary" uv run --no-project --isolated --with "yt-dlp==$version" \
-    python -m unittest discover -s tests -v
-done
-uv run --no-project --isolated --with "yt-dlp==$version" \
-  python tests/compare.py --rounds 5 --samples 31 --real-samples 3 \
-  --output target/ixian-comparison.json
+uv run --python 3.12 --no-project --isolated --with "yt-dlp==$version" \
+  python tests/compare.py --rust "$baseline/target/release/ixian" \
+  --rounds 5 --samples 31 --real-samples 3 --output target/ixian-comparison.json
 ```
 
 [The comparison](../tests/compare.py) reverses the order each round. Each cache
