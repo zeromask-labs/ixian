@@ -1,0 +1,141 @@
+namespace ixian
+
+@repr(C) @derive(Copy)
+priv struct PollFd {
+    fd: i32
+    events: i16 = 1
+    ready: i16 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct Child {
+    pid: i32 = -1
+    out: i32 = -1
+    err: i32 = -1
+}
+
+priv extern service Os {
+    fn init() -> i32 = "ix_init"
+    fn stopped() -> i32 = "ix_stopped"
+    fn listen(host: [u8], port: u16) -> i32 = "ix_listen"
+    fn accept(fd: i32) -> i32 = "ix_accept"
+    fn close(fd: i32) = "ix_close"
+    fn poll(mut set: [PollFd], ms: i32) = "ix_poll"
+    fn read(fd: i32, mut dst: [u8]) -> i64 = "ix_read"
+    fn write(fd: i32, data: [u8]) -> i64 = "ix_write"
+    fn file(path: [u8]) -> i32 = "ix_file"
+    fn sendfile(fd: i32, file: i32, start: u64, len: u64) -> i64 = "ix_sendfile"
+    fn lock(path: [u8], create: i32) -> i32 = "ix_lock"
+    fn private_dir(path: [u8], fix: i32) -> i32 = "ix_private"
+    fn space(path: [u8]) -> i64 = "ix_space"
+    fn spawn(args: [u8]) -> Child = "ix_spawn"
+    fn wait(pid: i32, cancel: i32) -> i32 = "ix_wait"
+}
+
+priv bundle Runtime = { Os, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+priv fn epoch() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1000000000 }
+
+priv fn uuid() -> str needs { std.sys.Random } {
+    let id = std.Uuid.v4() ?? { assert false; return "" }
+    id.text()
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn env(name: str, fallback: str = "") -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? return fallback.clone()
+    if v.is_empty() { return fallback.clone() }
+    v
+}
+
+priv fn number(name: str, fallback: u64, zero: bool = false) -> u64 needs { std.sys.Env } {
+    let n = std.num.parse_u64(env(name).trim()) ?? return fallback
+    if n == 0 && !zero { return fallback }
+    n
+}
+
+priv fn milliseconds(name: str, fallback: u64, cap: u64 = 600000) -> u64 needs { std.sys.Env } {
+    let ms = std.num.parse_f64(env(name).trim()) ?? return fallback
+    if !(ms > 0.0) { return fallback }
+    std.num.min(ms, cap.to_f64()).to_u64()
+}
+
+// yt-dlp takes --proxy on the command line. Never put credentials there.
+priv fn valid_proxy(proxy: str) -> bool {
+    let parts = proxy.split_once("://") ?? return false
+    if parts.before != "http" && parts.before != "https" && parts.before != "socks5" { return false }
+    if contains_any(parts.after, ["@", "/", "?", "#", "%", "\\"]) { return false }
+    let url = http.parse_url("http://${parts.after}") ?? return false
+    !url.host.is_empty()
+}
+
+test "YouTube proxies must be credential-free endpoints" {
+    assert valid_proxy("http://route:8080")
+    assert valid_proxy("socks5://127.0.0.1:1080")
+    assert !valid_proxy("http://user:pass@route")
+    assert !valid_proxy("https://route/?token=secret")
+    assert !valid_proxy("file:///tmp")
+}
+
+priv fn configure() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let plugin = env("YTDLP_PLUGIN_DIR", "yt-dlp-plugins")
+    if !(std.sys.Fs.exists(plugin) ?? false) { plugin = "" }
+    Config {
+        tmp: std.path.join(env("TMPDIR", "/tmp"), "ixian-work"),
+        store: env("IXIAN_COOKIE_DIR"), token: env("IXIAN_TOKEN").trim(),
+        downloader: env("YTDLP_PATH", "yt-dlp"), plugin, format: env("YTDLP_FORMAT", DEFAULT_FORMAT),
+        youtube_fast: lower(env("IXIAN_YOUTUBE_FAST", "on")) == "on",
+        youtube_proxy: env("IXIAN_YOUTUBE_PROXY").trim(),
+        ffprobe: env("FFPROBE_PATH", "ffprobe"), ffmpeg: env("FFMPEG_PATH", "ffmpeg"),
+        timeout: milliseconds("YTDLP_TIMEOUT_MS", 600000), info_timeout: milliseconds("YTDLP_INFO_TIMEOUT_MS", 15000),
+        limit: number("MAX_CONCURRENT", 4), queue: number("MAX_QUEUE", 32),
+        job_ttl: milliseconds("JOB_TTL_MS", 3600000, 9007199254740991),
+        log: env("RUST_LOG", "info").contains("info"),
+        grace: milliseconds("IXIAN_SHUTDOWN_GRACE_MS", 15000, 9007199254740991),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Os, std.sys.Host, std.tasks.PoolTasks } {
+        let wake = Os.init()
+        if wake < 0 { std.sys.Stdio.eprintln("ixian: cannot create signal pipe"); return 1 }
+        let cfg = configure()
+        if !cfg.youtube_proxy.is_empty() && !valid_proxy(cfg.youtube_proxy) {
+            std.sys.Stdio.eprintln("ixian: IXIAN_YOUTUBE_PROXY requires an HTTP, HTTPS or SOCKS5 endpoint without credentials or path")
+            return 1
+        }
+        let host = env("HOST", "127.0.0.1")
+        let port = number("PORT", 3000, true)
+        if port > 65535 { port = 3000 }
+        let cache = Cache {
+            entries: Map.new(), dirty: Set.new(), ttl: number("CACHE_TTL", 604800, true),
+            budget: number("CACHE_MAX_BYTES", 10737418240, true)
+        }
+        let started = now()
+        let dir = env("IXIAN_CACHE_DIR", std.path.join(env("TMPDIR", "/tmp"), "ixian-cache"))
+        match lower(dir.trim()) {
+            "off" | "none" | "0" | "false" => (),
+            _ => load_cache(mut cache, dir) ?? std.sys.Stdio.eprintln("ixian: cannot open cache, continuing without caching"),
+        }
+        std.sys.Fs.create_dir_mode(cfg.tmp, 448) ?? ()
+        if Os.private_dir(cfg.tmp, 0) == 0 {
+            std.sys.Stdio.eprintln("ixian: expected a private scratch directory at ${cfg.tmp}")
+            return 1
+        }
+        sweep(cfg, cache.dir, true)
+        let buf = Vec.filled<u8>(65536, 0)
+        let ytdlp = version(cfg.downloader, mut buf.slice_mut(0, 65536))
+        let listener = Os.listen(host, port.to_u16())
+        if listener < 0 {
+            std.sys.Stdio.eprintln("ixian: cannot listen on $host:$port")
+            return 1
+        }
+        let server = Server { cfg, cache, version: ytdlp, started }
+        run_server(mut server, listener, wake, mut buf.slice_mut(0, 65536))
+        0
+    }
+}

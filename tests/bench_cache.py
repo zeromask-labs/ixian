@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +10,7 @@ from itertools import count
 from pathlib import Path
 from statistics import median
 
-from server import request, serve
+from server import request, server_process
 
 STUB = r"""#!/bin/sh
 set -eu
@@ -45,12 +46,22 @@ def measure(call, samples):
     return round(median(timings), 3)
 
 
-def benchmark(entries, samples):
+def rss_kib(process):
+    # The Debian runtime image has procfs but no ps executable.
+    status = Path(f"/proc/{process.pid}/status")
+    if status.is_file():
+        for line in status.read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(process.pid)]))
+
+
+def benchmark(entries, samples, binary=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         cache = root / "cache"
         populate(cache, entries)
-        with serve(root, STUB, cache=cache, profile="release") as base:
+        with server_process(root, STUB, cache=cache, profile="release", binary=binary) as (base, process):
             def health():
                 return request(base, "/healthz")
 
@@ -74,6 +85,9 @@ def benchmark(entries, samples):
             }
             if stats()["hits"] != samples + 1:
                 raise RuntimeError("expected warm cache hits")
+            if binary is not None:
+                # Sample the server alone, after the last child has exited.
+                result["rss_kib"] = rss_kib(process)
 
             # Pair every hit with a new health request. A single background
             # poller can miss nearly all the samples in a short benchmark.

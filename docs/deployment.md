@@ -2,7 +2,7 @@
 
 ## Requirements
 
-For running from source:
+For the default Rust build from source (see [Blood](blood.md) for the experimental build):
 
 - [Rust](https://rustup.rs) (edition 2021)
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`brew install yt-dlp`)

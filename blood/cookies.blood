@@ -1,0 +1,146 @@
+namespace ixian
+
+priv fn session(jar: str, seconds: u64) -> str {
+    if !jar.starts_with("# Netscape HTTP Cookie File") && !jar.starts_with("# HTTP Cookie File") { return "missing" }
+    let status = "missing"
+    for line in jar.lines() {
+        if !line.contains("\tsessionid\t") { continue }
+        let row = if line.starts_with("#HttpOnly_") { line[10..line.len()].clone() } else { line.clone() }
+        let cells = row.split("\t")
+        if cells.len() != 7 || cells[2] != "/" || cells[5] != "sessionid" || cells[6].trim().is_empty() { continue }
+        if cells[3] != "TRUE" && cells[3] != "FALSE" { continue }
+        let domain = cells[0]
+        if !(((domain == ".instagram.com" || domain == ".www.instagram.com") && cells[1] == "TRUE") ||
+             ((domain == "instagram.com" || domain == "www.instagram.com") && cells[1] == "FALSE")) { continue }
+        if cells[4].is_empty() { return "present" }
+        let expiry = cells[4].split(".")
+        if expiry.len() > 2 || expiry.is_empty() { continue }
+        let valid = true
+        for part in expiry {
+            if part.is_empty() { valid = false }
+            for i in 0..part.len() {
+                if !std.text.is_ascii_digit(part.byte(i)) { valid = false }
+            }
+        }
+        if !valid { continue }
+        let t = std.num.parse_u64(expiry[0]) ?? continue
+        if t == 0 || t > seconds { return "present" }
+        status = "expired"
+    }
+    status
+}
+
+priv fn session_hint(status: str) -> str {
+    match status {
+        "expired" => "The Instagram sessionid cookie has expired. Sign in again and refresh the Instagram cookies in Ixian.",
+        "present" => "Check that the signed-in Instagram account can view this post, then refresh its cookies in Ixian.",
+        _ => "The Instagram sessionid cookie is missing. Export cookies including HttpOnly from a signed-in account that can view this post.",
+    }
+}
+
+priv fn too_large() -> Problem { Problem { code: 413, message: "cookies exceed the 1048576 byte limit" } }
+
+priv fn cookie_file(input: str, platform: str, storing: bool) -> str fails { Problem } {
+    if input.len() > 1048576 { fail too_large() }
+    if input.contains("\t") {
+        if !storing { return input.clone() }
+        let end = input.len()
+        while end > 0 && (input.byte(end - 1) == '\n' || input.byte(end - 1) == '\r') { end -= 1 }
+        if end >= 1048576 { fail too_large() }
+        for line in input.lines() {
+            if (!line.trim_start().starts_with("#") || line.starts_with("#HttpOnly_")) && line.split("\t").len() >= 7 {
+                return "${input[0..end]}\n"
+            }
+        }
+        fail bad("cookie file has no entries")
+    }
+    let header = input.trim()
+    if lower(header).starts_with("cookie:") { header = header[7..header.len()].trim() }
+    let jar = "# Netscape HTTP Cookie File\n"
+    for pair in header.split(";") {
+        if !pair.contains("=") { continue }
+        let kv = split(pair, "=")
+        let name = kv.before.trim()
+        if name.is_empty() { continue }
+        let value = kv.after.trim().trim_matches("\"")
+        let row = "\tTRUE\t/\tTRUE\t2147483647\t$name\t$value\n"
+        jar.push(".$platform.com$row")
+        if platform == "x" { jar.push(".twitter.com$row") }
+        if jar.len() > 1048576 { fail too_large() }
+    }
+    if storing && !jar.contains("\t") { fail bad("no cookies found") }
+    jar
+}
+
+priv fn resolve_jar(store: str, platform: str, supplied: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !supplied.trim().is_empty() { return cookie_file(supplied, platform, false)? }
+    if store.is_empty() { return "" }
+    let path = "$store/$platform.txt"
+    if !(std.sys.Fs.exists(path) ?? fail internal("cannot check stored cookies")) { return "" }
+    let meta = std.sys.Fs.stat(path) ?? fail internal("cannot read stored cookies")
+    if meta.len > 1048576 { fail too_large() }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) ?? fail internal("cannot read stored cookies")
+    let text = bytes.to_str() ?? fail internal("stored cookies must be UTF-8")
+    if text.trim().is_empty() { return "" }
+    cookie_file(text, platform, false)?
+}
+
+priv fn mtime(path: str) -> u64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) ?? return 0
+    if s.kind != .File || s.modified.ns < 0 { return 0 }
+    s.modified.ns.to_u64() / 1000000000
+}
+
+priv fn list_cookies(store: str) -> str needs { Runtime } {
+    let enabled = !store.is_empty()
+    let entries: Vec<str> = []
+    for p in platforms() {
+        let t = if enabled { mtime("$store/$p.txt") } else { 0 }
+        let present = t > 0
+        let row = "{\"platform\":\"$p\",\"present\":$present"
+        if present {
+            row.push(",\"mtime\":$t")
+            if p == "instagram" {
+                let state = try { session(resolve_jar(store, p, "")?, epoch()) } catch { Problem { .. } => "unreadable" }
+                row.push(",\"session_cookie\":\"$state\"")
+            }
+        }
+        row.push("}")
+        entries.push(move row)
+    }
+    let rows = std.text.join(entries, ",")
+    "{\"enabled\":$enabled,\"cookies\":[$rows]}"
+}
+
+priv fn change_cookie(store: str, platform: str, body: str, delete: bool) -> str needs { Runtime } fails { Problem } {
+    if !platforms().contains(platform) { fail bad("unknown platform") }
+    if store.is_empty() { fail bad("cookie store disabled; set IXIAN_COOKIE_DIR") }
+    let path = "$store/$platform.txt"
+    if delete {
+        let exists = std.sys.Fs.exists(path) ?? fail internal("cannot check cookie file")
+        if exists { std.sys.Fs.remove(path) ?? fail internal("cannot delete stored cookies") }
+        return "{\"platform\":\"$platform\",\"deleted\":$exists}"
+    }
+    let jar = cookie_file(body, platform, true)?
+    if platform == "instagram" {
+        let status = session(jar, epoch())
+        if status != "present" {
+            fail Problem { message: "Instagram cookies were not saved", hint: session_hint(status) }
+        }
+    }
+    std.sys.Fs.make_dir_all(store) ?? fail internal("cannot create cookie store")
+    if Os.private_dir(store, 1) == 0 { fail internal("cannot secure cookie store") }
+    let tmp = "$store/.$platform.${uuid()}.tmp"
+    std.sys.Fs.write_atomic(tmp, jar) ?? fail internal("cannot write cookies")
+    errdefer remove_file(tmp)
+    std.sys.Fs.rename(tmp, path) ?? fail internal("cannot store cookies")
+    "{\"platform\":\"$platform\",\"stored\":true,\"mtime\":${mtime(path)}}"
+}
+
+test "Instagram checks domain, path and fractional expiry" {
+    assert session(cookie_file("Cookie: sessionid=abc", "instagram", true)?, 42) == "present"
+    let prefix = "# Netscape HTTP Cookie File\n#HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t"
+    assert session("${prefix}1.0\tsessionid\tabc\n", 42) == "expired"
+    assert session("${prefix}0\tsessionid\tabc\n", 42) == "present"
+    assert session(cookie_file("sessionid=abc", "x", false)?, 42) == "missing"
+}

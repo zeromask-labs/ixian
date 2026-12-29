@@ -1,0 +1,209 @@
+namespace ixian
+
+priv struct Client {
+    fd: i32 = -1
+    conn: http.Conn = http.Conn.open(http.Config {}, 0)
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    scan: u64 = 0
+    path: str = ""
+    query: str = ""
+    method: str = ""
+    id: str = ""
+    soft: bool = false
+    token: str = ""
+    range: str = ""
+    none_match: str = ""
+    if_match: str = ""
+    since: str = ""
+    unmodified: str = ""
+    keep: bool = false
+    writing: bool = false
+    sent: u64 = 0
+    file: i32 = -1
+    offset: u64 = 0
+    remaining: u64 = 0
+    deadline: u64 = 0
+}
+
+priv fn headers(mut c: Client, head: http.RequestHead) needs { Runtime } {
+    let wire = http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }
+    let rx = c.conn.rx.view_of()
+    c.method = http.method_name(head.method)
+    c.keep = head.keep_alive
+    c.path = http.path(rx, head)
+    c.query = http.query_text(rx, head)
+    c.id = http.request_header(wire, rx, "x-request-id") ?? uuid()
+    c.range = http.request_header(wire, rx, "range") ?? ""
+    c.none_match = http.request_header(wire, rx, "if-none-match") ?? ""
+    c.if_match = http.request_header(wire, rx, "if-match") ?? ""
+    c.since = http.request_header(wire, rx, "if-modified-since") ?? ""
+    c.unmodified = http.request_header(wire, rx, "if-unmodified-since") ?? ""
+    let ua = http.request_header(wire, rx, "user-agent") ?? ""
+    c.soft = lower(ua).contains("shortcut") || http.request_header(wire, rx, "cf-access-client-id").is_some() ||
+        c.query.split("&").contains("soft=1")
+    let auth = http.request_header(wire, rx, "authorization") ?? ""
+    c.token = if lower(auth).starts_with("bearer ") { auth[7..auth.len()].trim() }
+              else { http.request_header(wire, rx, "x-ixian-token") ?? "" }
+}
+
+priv fn receive(mut c: Client, data: [u8]) -> bool needs { Runtime } fails { Problem } {
+    let cfg = http.Config { max_body: 16777216 }
+    c.conn.rx.push_bytes(data)
+    if c.method.is_empty() {
+        let limits = http.ConnLimits { max_head: 65536, max_headers: 100 }
+        match http.next_head(c.conn.rx.view_of(), mut c.scan, limits) {
+            .More => return false,
+            .Refused { status, .. } => fail Problem { code: status.to_u64(), message: "invalid request" },
+            .Whole { head, end } => {
+                headers(mut c, head)
+                match c.conn.begin_body_stream(cfg, head, end, now()) {
+                    .Complete => return true,
+                    .Refused { status } => fail Problem { code: status.to_u64(), message: "request body too large" },
+                    .Streaming { .. } => {
+                        if head.expect_continue { c.conn.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+                    },
+                }
+            },
+        }
+    }
+    match c.conn.take_body_chunk(cfg, mut c.body, now()) {
+        .NeedMore => false,
+        .Complete => true,
+        .Data { complete, .. } => complete,
+        .Refused { status } => fail Problem { code: status.to_u64(), message: "invalid request body" },
+    }
+}
+
+priv fn reply(mut c: Client, status: u64, length: u64, extra: str) needs { Runtime } {
+    c.writing = true
+    c.deadline = now() + 30000
+    if c.id.is_empty() { c.id = uuid() }
+    let reason = http.reason(status.to_u16())
+    let connection = if c.keep { "keep-alive" } else { "close" }
+    c.conn.tx.push_str("HTTP/1.1 $status $reason\r\nConnection: $connection\r\nX-Request-Id: ${c.id}\r\n")
+    c.conn.tx.push_bytes(http.date_header(std.sys.Clock.wall()))
+    if status != 304 { c.conn.tx.push_str("Content-Length: $length\r\n") }
+    c.conn.tx.push_str(extra)
+    c.conn.tx.push_str("\r\n")
+}
+
+priv fn json(mut c: Client, status: u64, body: str) needs { Runtime } {
+    reply(mut c, status, body.len(), "Content-Type: application/json\r\n")
+    if c.method != "HEAD" { c.conn.tx.push_str(body) }
+}
+
+priv fn error_json(e: Problem, job: bool) -> str {
+    let out = std.json.object()
+    out.push("error", .Str(e.message.clone()))
+    if job { out.push("code", .Str(e.kind.clone())) }
+    else { out.push("code", std.json.Value.from_u64(e.code)) }
+    if !e.hint.is_empty() && (!job || e.kind != "timeout") { out.push("hint", .Str(e.hint.clone())) }
+    else if job { out.push("hint", .Null) }
+    out.finish().encode()
+}
+
+priv fn reject(mut c: Client, e: Problem) needs { Runtime } {
+    let code = if c.soft { 200 } else { e.code }
+    json(mut c, code, error_json(e, false))
+}
+
+priv fn matches_etag(header: str, tag: str) -> bool {
+    for v in header.split(",") {
+        if v.trim() == "*" || v.trim() == tag || v.trim() == "W/$tag" { return true }
+    }
+    false
+}
+
+// Open before returning to the loop. Unlinking scratch or evicting this
+// object cannot invalidate a slow reader's descriptor.
+priv fn serve_file(mut c: Client, m: Media, platform: str, inline: bool) needs { Runtime } fails { Problem } {
+    let st = std.sys.Fs.stat(m.path) ?? fail internal("missing file")
+    let tag = "\"${st.inode}-${st.modified.ns}-${m.size}\""
+    let kind = if inline { "inline" } else { "attachment" }
+    let name = ""
+    std.enc.push_percent(mut name, m.name, .Component)
+    let extra = "Cache-Control: private\r\nETag: $tag\r\nAccept-Ranges: bytes\r\nX-Ixian-Platform: $platform\r\nContent-Disposition: $kind; filename*=UTF-8''$name\r\n"
+    let date = std.text.from_utf8_lossy(http.date_header(st.modified))
+    extra.push("Last-Modified: ${date[6..date.len()]}")
+    let modified = st.modified.ns / 1000000000
+    if !c.if_match.is_empty() && !matches_etag(c.if_match, tag) {
+        reply(mut c, 412, 0, extra)
+        return
+    }
+    if http.parse_date(c.unmodified) is .Some(t) {
+        if modified > t.ns / 1000000000 { reply(mut c, 412, 0, extra); return }
+    }
+    let cached = matches_etag(c.none_match, tag)
+    if c.none_match.is_empty() {
+        if http.parse_date(c.since) is .Some(t) { cached = modified <= t.ns / 1000000000 }
+    }
+    if cached { reply(mut c, 304, 0, extra); return }
+    let len = m.size
+    let status: u64 = 200
+    match http.parse_byte_range(c.range, m.size) {
+        .Satisfied(r) => {
+            status = 206
+            c.offset = r.start
+            len = r.len()
+            extra.push("Content-Range: bytes ${r.start}-${r.end - 1}/${m.size}\r\n")
+        },
+        .Unsatisfiable | .Ignore => {
+            extra.push("Content-Range: bytes */${m.size}\r\n")
+            reply(mut c, 416, 0, extra)
+            return
+        },
+        .None => (),
+    }
+    if c.method != "HEAD" && len > 0 {
+        c.file = Os.file(m.path)
+        if c.file < 0 { fail internal("cannot open media") }
+        c.remaining = len
+    }
+    extra.push("Content-Type: ${m.mime}\r\n")
+    reply(mut c, status, len, extra)
+}
+
+priv fn close_client(mut c: Client) needs { Os } {
+    Os.close(c.fd)
+    Os.close(c.file)
+    c.fd = -1
+    c.file = -1
+}
+
+priv fn send(mut c: Client) needs { Runtime } {
+    let n = c.conn.tx.len()
+    if c.sent < n {
+        let count = Os.write(c.fd, c.conn.tx.view_range(c.sent, n))
+        if count < 0 { close_client(mut c); return }
+        c.sent += count.to_u64()
+        if c.sent < n { return }
+        c.conn.tx.clear()
+        c.sent = 0
+    }
+    if !c.writing { return }
+    if c.remaining > 0 {
+        let count = Os.sendfile(c.fd, c.file, c.offset, c.remaining)
+        if count < 0 { close_client(mut c); return }
+        if count > 0 { c.deadline = now() + 30000 }
+        c.offset += count.to_u64()
+        c.remaining -= count.to_u64()
+    }
+    if c.remaining == 0 {
+        if c.keep && Os.stopped() == 0 {
+            Os.close(c.file)
+            let fd = c.fd
+            c = Client { fd, deadline: now() + 30000 }
+        } else { close_client(mut c) }
+    }
+}
+
+test "incremental request framing and soft errors" {
+    provide { Os, std.sys.Host } {
+        let c = Client {}
+        assert !receive(mut c, "POST /info?soft=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{")?
+        assert receive(mut c, "}")?
+        assert c.soft && c.body.to_str()? == "{}"
+        reject(mut c, bad("invalid"))
+        assert c.conn.tx.to_str()?.starts_with("HTTP/1.1 200 OK\r\n")
+    }
+}

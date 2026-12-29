@@ -2,6 +2,7 @@
 
 ## Architecture
 
+- The [Blood implementation](blood.md) lives in [`blood/`](../blood/). Both servers use the same Python loopback tests and benchmark fixtures. Set `IXIAN_BINARY` to an absolute executable path to override the Rust binary in those tests.
 - `src/main.rs` starts the service and coordinates shutdown. HTTP routes live in `src/api/`. The request, cookies and jobs modules handle validation, credential resolution and queueing. Both download paths use the executor in `src/download/`, the disk index in `src/cache/` and scratch leases in `src/scratch.rs`.
 
 Requirements and configuration are in [Deployment & configuration](deployment.md).

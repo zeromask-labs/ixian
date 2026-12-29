@@ -2,7 +2,7 @@
 
 # ixian
 
-Self-hosted yt-dlp server in Rust — one HTTP API for video, audio and metadata from YouTube, X, Instagram and TikTok.
+Self-hosted yt-dlp server with Rust and [Blood](docs/blood.md) implementations. One HTTP API for video, audio and metadata from YouTube, X, Instagram and TikTok.
 
 ```sh
 docker run -d --init --name ixian -p 127.0.0.1:3000:3000 --restart unless-stopped \
@@ -13,7 +13,9 @@ docker run -d --init --name ixian -p 127.0.0.1:3000:3000 --restart unless-stoppe
 
 </div>
 
-Prefer source? Install Rust, yt-dlp and ffmpeg ([requirements](docs/deployment.md#requirements)), then run `cargo run --release`. Or `docker compose up -d` with [`compose.yaml`](compose.yaml).
+The published image and Compose use Rust. To run it from source, install Rust, yt-dlp and ffmpeg ([requirements](docs/deployment.md#requirements)), then run `cargo run --release`.
+
+To try the experimental Blood server, run `docker build --target blood -t ixian-blood .` and use `ixian-blood` in the command above. See [native builds, compatibility and benchmarks](docs/blood.md).
 
 ## Let an agent set it up
 
