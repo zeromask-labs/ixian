@@ -15,7 +15,12 @@ def check_cache(writer, reader):
         root = Path(tmp)
         bodies = [
             {"url": "https://youtu.be/abc?si=share", "quality": "720"},
+            {"url": "https://www.youtube.com/old/%2E%2e/%73horts//clip?v=x&q=%C3%A9&q=x&q=+"},
+            {"url": "HTTP://YOUTU.BE:80/../unused/.%2E//movie%2Fclip?feature=share#part"},
+            {"url": "http://m.youtu.be:443/clip?si=share"},
             {"url": "https://x.com/clip/a%2Fb?b=q&a=1", "item": 2},
+            {"url": "https://x.com/test%5Bfoo%5D%5E%7C%2F%255B"},
+            {"url": "https://x.com:80/a//%2E./b//%252e%252e/./c?q=..#part"},
             {"url": "https://www.instagram.com/reel/12345/", "instagram_cookies": "sid=demo"},
             {"url": "https://www.tiktok.com/@a/video/1?is_from_webapp=1", "embed": ["metadata"]},
         ]

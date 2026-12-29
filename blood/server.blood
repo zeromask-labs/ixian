@@ -43,6 +43,13 @@ priv fn job_route(mut s: Server, mut c: Client, raw: str, file: bool, delete: bo
     } else { json(mut c, 200, snapshot(j, 0)) }
 }
 
+priv fn release_request(mut c: Client) {
+    c.token = ""
+    c.query = ""
+    c.body = std.bytes.Bytes.new()
+    c.conn.rx = std.bytes.Bytes.new()
+}
+
 priv fn route(mut s: Server, mut c: Client) needs { Runtime } fails { Problem } {
     let get = c.method == "GET" || c.method == "HEAD"
     let post = c.method == "POST"
@@ -60,8 +67,12 @@ priv fn route(mut s: Server, mut c: Client) needs { Runtime } fails { Problem } 
     } else if path == "/cache/stats" || path == "/cache" {
         if !(if path == "/cache" { delete } else { get }) { fail denied }
         authorize(s.cfg.token, c.token)?
-        let text = if delete { clear_cache(mut s.cache) } else { stats(s.cache) }
-        json(mut c, 200, text)
+        if !delete { json(mut c, 200, stats(s.cache)) }
+        else if s.cache.lock < 0 { json(mut c, 200, r#"{"enabled":false,"cleared":0}"#) }
+        else {
+            release_request(mut c)
+            s.clears.push(std.mem.replace(mut c, move Client {}))
+        }
     } else if path == "/download" || path == "/info" || path == "/jobs" {
         let job = path == "/jobs"
         let info = path == "/info"
@@ -72,10 +83,7 @@ priv fn route(mut s: Server, mut c: Client) needs { Runtime } fails { Problem } 
             fail bad("missing 'url' in JSON body")
         }
         let spec = parse(obj, info, s.cfg)?
-        c.token = ""
-        c.query = ""
-        c.body = std.bytes.Bytes.new()
-        c.conn.rx = std.bytes.Bytes.new()
+        release_request(mut c)
         submit(mut s, mut c, move spec, job)?
     } else {
         let parts = path.split("/")
@@ -89,6 +97,16 @@ priv fn route(mut s: Server, mut c: Client) needs { Runtime } fails { Problem } 
             job_route(mut s, mut c, parts[2], parts.len() == 4, delete)?
         } else { fail Problem { code: 404, message: "not found" } }
     }
+}
+
+priv fn request_log(c: Client) -> str {
+    std.text.escape_term_hazards("ixian ${c.method} ${c.path} request_id=${std.json.encode(c.id)}")
+}
+
+test "request logs omit queries and escape terminal controls" {
+    let c = Client { method: "GET", path: "/info", query: "private", id: "clip\u{202e}name" }
+    let line = request_log(c)
+    assert line.contains("clip\\u{202e}name") && !line.contains("private")
 }
 
 priv fn service_client(mut s: Server, mut c: Client, ready: i16, mut buf: [u8]) needs { Runtime } fails { Problem } {
@@ -105,9 +123,7 @@ priv fn service_client(mut s: Server, mut c: Client, ready: i16, mut buf: [u8]) 
                 // Reuse sequential HTTP/1.1 connections. Close after this
                 // response if the peer already pipelined another request.
                 c.keep = c.keep && c.conn.at == c.conn.rx.len()
-                if s.cfg.log {
-                    std.sys.Stdio.eprintln("ixian ${c.method} ${c.path} request_id=${std.json.encode(c.id)}")
-                }
+                if s.cfg.log { std.sys.Stdio.eprintln(request_log(c)) }
                 route(mut s, mut c)?
             }
         }
@@ -153,66 +169,128 @@ priv fn service_work(mut s: Server, fds: Vec<PollFd>, base: u64, mut buf: [u8]) 
     }
 }
 
-priv fn run_server(mut s: Server, listener: i32, wake: i32, mut buf: [u8]) needs { Runtime } {
-    let fds: Vec<PollFd> = []
-    let cleanup = now() + 100
-    let maintenance = now() + 30000
-    let reaper = now() + 3600000
-    let shutdown: u64 = 0
+priv struct Events {
+    listener: i32
+    wake: i32
+    fds: Vec<PollFd> = []
+    cleanup: u64
+    maintenance: u64
+    reaper: u64
+    shutdown: u64 = 0
+}
+
+priv fn poll_once(mut s: Server, mut events: Events, mut buf: [u8], idle: i32) needs { Runtime } {
+    events.fds.clear()
+    let accept = events.shutdown == 0 && s.peers.len() + s.pending.len() + s.clears.len() < 256
+    events.fds.push(PollFd { fd: if accept { events.listener } else { -1 } })
+    let n = s.peers.len()
+    for c in s.peers {
+        let interest: i16 = if c.writing || !c.conn.tx.is_empty() { 4 } else { 1 }
+        events.fds.push(PollFd { fd: c.fd, events: interest })
+    }
+    let delay: i32 = if events.shutdown == 0 { idle } else { 10 }
+    for w in s.pending {
+        events.fds.push(PollFd { fd: w.client.fd })
+        events.fds.push(PollFd { fd: w.process.child.out })
+        events.fds.push(PollFd { fd: w.process.child.err })
+        if w.job.status == "queued" && !s.keys.contains(w.key) && (s.active < s.cfg.limit || w.client.fd >= 0) { delay = 0 }
+        if w.deadline > 0 {
+            let time = now()
+            let remaining = if w.deadline > time { w.deadline - time } else { 0 }
+            delay = std.num.min(delay, std.num.min(remaining, 100).to_i32())
+        }
+    }
+    events.fds.push(PollFd { fd: events.wake })
+    let count = events.fds.len()
+    Os.poll(mut events.fds.slice_mut(0, count), delay)
+    if events.fds[count - 1].ready != 0 { let _ = Os.read(events.wake, mut buf) }
+    if !s.pending.is_empty() { service_work(mut s, events.fds, n + 1, mut buf) }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let c = s.peers.swap_remove(i) ?? continue
+        if Os.stopped() != 0 && !c.writing { close_client(mut c); continue }
+        service_client(mut s, mut c, events.fds[i + 1].ready, mut buf) catch {
+            e => { reject(mut c, e); send(mut c) },
+        }
+        if c.fd >= 0 { s.peers.push(move c) }
+    }
+    if events.fds[0].ready != 0 && Os.stopped() == 0 {
+        let fd = Os.accept(events.listener)
+        if fd >= 0 { s.peers.push(Client { fd, deadline: now() + 30000 }) }
+    }
+    if now() >= events.cleanup {
+        if s.history.len() > 0 { expire_jobs(mut s, false) }
+        events.cleanup = now() + 100
+    }
+    if now() >= events.maintenance && s.cache.clearing.is_empty() {
+        flush_cache(mut s.cache)
+        events.maintenance = now() + 30000
+    }
+    if now() >= events.reaper {
+        sweep(s.cfg, s.cache.dir, false)
+        events.reaper = now() + 3600000
+    }
+}
+
+// Keep the cache index and all sockets on the event loop. While one batch
+// is being unlinked, handle HTTP, child output, cancellation and deadlines.
+priv fn clear_cache(mut s: Server, mut events: Events, mut buf: [u8]) needs { Runtime, std.tasks.Tasks } {
+    begin_clear(mut s.cache)
+    detach_batch(mut s.cache)
+    while !s.cache.staged.is_empty() || !s.cache.clearing.is_empty() {
+        let paths = std.mem.take(mut s.cache.staged)
+        scope {
+            let task = fork { reap_files(paths) }
+            poll_once(mut s, mut events, mut buf, 0)
+            // Overlap the next set of renames with the previous purge.
+            if Os.stopped() == 0 { detach_batch(mut s.cache) }
+            // Native poll holds its scheduler slot. On one CPU join directly
+            // so that the calling thread can execute the queued task.
+            if std.tasks.Tasks.width() > 1 {
+                // A trapped task may never report is_finished(). Bound the
+                // wait per batch, independently of the client's read timeout.
+                let join_by = now() + 30000
+                while !task.is_finished() && Os.stopped() == 0 && now() < join_by {
+                    poll_once(mut s, mut events, mut buf, 1)
+                }
+            }
+            task.join_ok()
+        }
+        if Os.stopped() != 0 { return }
+    }
+    s.cache.clearing = Map.new()
+    trim_cache(mut s.cache)
+    let c = s.clears.remove(0) ?? return
+    json(mut c, 200, "{\"enabled\":true,\"cleared\":${s.cache.cleared},\"bytes\":${s.cache.cleared_bytes}}")
+    send(mut c)
+    if c.fd >= 0 { s.peers.push(move c) }
+}
+
+priv fn stop_clears(mut s: Server) needs { Runtime } {
+    while !s.clears.is_empty() {
+        let c = s.clears.pop() ?? break
+        c.keep = false
+        reject(mut c, Problem { code: 503, message: "server shutting down" })
+        send(mut c)
+        if c.fd >= 0 { s.peers.push(move c) }
+    }
+    // The worker has joined. Only the next, already renamed batch needs
+    // reaping. Keep the remaining metadata for the final cache flush.
+    reap_files(std.mem.take(mut s.cache.staged))
+}
+
+priv fn run_server(mut s: Server, listener: i32, wake: i32, mut buf: [u8]) needs { Runtime, std.tasks.Tasks } {
+    let start = now()
+    let events = Events { listener, wake, cleanup: start + 100, maintenance: start + 30000, reaper: start + 3600000 }
     loop {
-        if Os.stopped() != 0 && shutdown == 0 { shutdown = now() + s.cfg.grace }
-        if shutdown != 0 && s.pending.is_empty() && (s.peers.is_empty() || now() >= shutdown) { break }
-        fds.clear()
-        let accept = shutdown == 0 && s.peers.len() + s.pending.len() < 256
-        fds.push(PollFd { fd: if accept { listener } else { -1 } })
-        let n = s.peers.len()
-        for c in s.peers {
-            let events: i16 = if c.writing || !c.conn.tx.is_empty() { 4 } else { 1 }
-            fds.push(PollFd { fd: c.fd, events })
+        if Os.stopped() != 0 && events.shutdown == 0 {
+            events.shutdown = now() + s.cfg.grace
+            stop_clears(mut s)
         }
-        let delay: i32 = if shutdown == 0 { 100 } else { 10 }
-        for w in s.pending {
-            fds.push(PollFd { fd: w.client.fd })
-            fds.push(PollFd { fd: w.process.child.out })
-            fds.push(PollFd { fd: w.process.child.err })
-            if w.job.status == "queued" && !s.keys.contains(w.key) && (s.active < s.cfg.limit || w.client.fd >= 0) { delay = 0 }
-            if w.deadline > 0 {
-                let time = now()
-                let remaining = if w.deadline > time { w.deadline - time } else { 0 }
-                delay = std.num.min(delay, std.num.min(remaining, 100).to_i32())
-            }
-        }
-        fds.push(PollFd { fd: wake })
-        let count = fds.len()
-        Os.poll(mut fds.slice_mut(0, count), delay)
-        if fds[count - 1].ready != 0 { let _ = Os.read(wake, mut buf) }
-        if !s.pending.is_empty() { service_work(mut s, fds, n + 1, mut buf) }
-        let i = n
-        while i > 0 {
-            i -= 1
-            let c = s.peers.swap_remove(i) ?? continue
-            if Os.stopped() != 0 && !c.writing { close_client(mut c); continue }
-            service_client(mut s, mut c, fds[i + 1].ready, mut buf) catch {
-                e => { reject(mut c, e); send(mut c) },
-            }
-            if c.fd >= 0 { s.peers.push(move c) }
-        }
-        if fds[0].ready != 0 && Os.stopped() == 0 {
-            let fd = Os.accept(listener)
-            if fd >= 0 { s.peers.push(Client { fd, deadline: now() + 30000 }) }
-        }
-        if now() >= cleanup {
-            if s.history.len() > 0 { expire_jobs(mut s, false) }
-            cleanup = now() + 100
-        }
-        if now() >= maintenance {
-            flush_cache(mut s.cache)
-            maintenance = now() + 30000
-        }
-        if now() >= reaper {
-            sweep(s.cfg, s.cache.dir, false)
-            reaper = now() + 3600000
-        }
+        if events.shutdown != 0 && s.pending.is_empty() && (s.peers.is_empty() || now() >= events.shutdown) { break }
+        if !s.clears.is_empty() && events.shutdown == 0 { clear_cache(mut s, mut events, mut buf) }
+        else { poll_once(mut s, mut events, mut buf, 100) }
     }
     for c in mut s.peers { close_client(mut c) }
     expire_jobs(mut s, true)
@@ -230,5 +308,20 @@ test "routes reject missing and untrusted URLs" {
         c.query = "url=https://x.com/a"
         route(mut s, mut c)?
         assert s.pending.len() == 1
+    }
+}
+
+test "a queued cache clear releases the request data after authorization" {
+    provide { Os, std.sys.Host } {
+        let cfg = Config { token: "secret" }
+        let cache = Cache { entries: Map.new(), dirty: Set.new(), lock: 0 }
+        let s = Server { cfg, cache, version: .None, started: now() }
+        let c = Client { method: "DELETE", path: "/cache", query: "private", token: "secret", id: "request" }
+        c.body.push_str("body")
+        c.conn.rx.push_str("request headers")
+        route(mut s, mut c)?
+        assert s.clears.len() == 1 && s.clears[0].id == "request"
+        assert s.clears[0].token.is_empty() && s.clears[0].query.is_empty()
+        assert s.clears[0].body.is_empty() && s.clears[0].conn.rx.is_empty()
     }
 }

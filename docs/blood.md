@@ -19,7 +19,8 @@ Clang 16 or newer and the [media tools](deployment.md#requirements). Run from th
 repository root so the default relative plugin directory resolves.
 
 ```sh
-(cd blood && blood pkg fetch && blood test && blood check && blood lint && blood build -o ixian)
+(cd blood && blood pkg fetch && blood test && blood check && blood lint \
+  && blood build --release --opt s --lto full -o ixian)
 ./blood/ixian
 ```
 
@@ -33,27 +34,163 @@ when running them simultaneously. Restarting either server loses the job registr
 
 - [Request parsing](../blood/request.blood) validates URLs and presets.
   [Cookie handling](../blood/cookies.blood) snapshots the jar before generating
-  the [cache key](../blood/key.blood). The comparison checks cache reuse in
-  both directions with one example from each platform.
+  the [cache key](../blood/key.blood). The key reuses the validated HTTP
+  target. It splits the path before decoding each segment once, resolves
+  literal and encoded dot segments, then sorts decoded query pairs. An
+  encoded slash stays inside its segment. The downloader still gets the
+  original cleaned link. Tests check Rust cache reuse in both directions
+  across all four platforms. The HTTP parser rejects userinfo and raw
+  spaces or non-ASCII characters. Percent-encode such characters in the
+  path and query before submitting a link.
 - A [single event loop](../blood/server.blood) owns HTTP connections, the job
   queue and cache indexes. The [scheduler](../blood/jobs.blood) shares a
   producer between matching requests. A waiting client can time out independently.
   The [process driver](../blood/process.blood) drains both pipes and tracks
-  progress, probing and conversion under a shared deadline.
+  progress, probing and conversion under a shared deadline. For `/info`,
+  `std.json.Pull` validates the captured bytes and skips fields such as signed
+  URLs and fragment lists. Only the API fields are decoded into records.
+  Invalid UTF-8 gets the same replacement characters as the other subprocess
+  output. Valid metadata needs no separate UTF-8 scan.
+  The 16 MiB limit on captured stdout still applies.
 - The [POSIX adapter](../blood/posix.c) handles sockets, polling, file transfers,
   permissions, locks, signals and process groups on macOS and Linux. The
   [HTTP implementation](../blood/http.blood) supports sequential HTTP/1.1 reuse
   and closes after a response if it detects pipelining. The loop limits admission
   to 256 connections and pending work items combined. Reads and stalled writes
-  have 30-second deadlines.
-- [Storage](../blood/storage.blood) uses hard links where possible. Filesystem
-  work runs on the event loop, so cross-volume copies, a large cache clear or
-  slow storage can delay other requests. Keep scratch and cache on the same
-  volume when possible. Request logging checks for `info` in `RUST_LOG` and
-  omits query strings. It does not interpret Rust tracing filters.
+  have 30-second deadlines. Both platforms enable `TCP_NODELAY` so small
+  ranges can follow their headers immediately.
+- At the start of `DELETE /cache`, [storage](../blood/storage.blood) moves
+  the old entries out of the active index. New downloads have the full byte
+  budget. Cache stats exclude the old entries, and cleanup does not count as
+  LRU eviction. The loop renames old objects into unique staging directories
+  in batches of 24. A replacement published during cleanup survives.
+  A scoped task removes the staged directories while the loop serves other
+  requests. With one worker the loop handles requests between batches.
+  A graceful shutdown returns 503 to waiting clear requests and removes the
+  staged batch. Any untouched objects remain available on restart.
+  Cross-volume copies, metadata flushes and slow filesystem calls can still
+  delay requests. Keep scratch and cache on the same volume for hard links.
+- Request logging checks for `info` in `RUST_LOG`, omits query strings and
+  escapes terminal control characters. It does not interpret Rust tracing filters.
 - The shared tests cover public behavior. Rust's internal unit and tear models
   still exercise Rust only. Uncommon URL encodings, error wording and MIME
   types outside the main formats can differ.
+
+## Blood 0.0.26 executable size and performance
+
+The new cache and metadata features initially grew the macOS arm64 executable
+from 1,018,621 to 1,384,914 bytes (+36.0%) at the same compiler version and
+release settings. Adding the changes in stages attributed about 149 kB to a
+second general-purpose URL parser and 217 kB to background cache cleanup,
+including the task pool and its cache bookkeeping. Metadata projection and log
+escaping barely changed file size. The estimates include linker alignment and
+depend on which change was added first. For these incremental builds the
+output name was always `ixian`, which changed the baseline by 11 bytes.
+
+Reusing the validated URL and reading metadata directly from bytes brought the
+executable to 1,235,874 bytes at the original settings. The Docker target and
+native build instructions use `--opt s --lto full` to optimize for size and
+allow optimization across modules. This reduced the macOS binary to 901,490
+bytes, 34.9% smaller than the first feature build. The original source at
+`64e5d24` also benefits from those flags. It produces 751,074 bytes, so the
+added functionality costs 150,416 bytes at matching settings. The Linux arm64
+executable in Docker went from 1,378,536 to 1,050,856 bytes (−23.8%).
+These sizes exclude yt-dlp, Node and ffmpeg.
+
+### Loopback measurements
+
+The [benchmark](../tests/bench_blood.py) rotated four builds over eight rounds
+on an Apple M4 running macOS 27.3 arm64 on December 29, 2026. All used Blood
+0.0.26. The baseline is `64e5d24`. The first feature build was saved before
+the size changes. The final two builds use identical source with full
+link-time optimization. The table reports medians across the [individual
+rounds](blood-size-benchmark.json). The macOS run predates the addition of
+the `range_1kib_ms` probe. That field first appears in the Linux results.
+Both tables record the builds before the cache concurrency and URL parity
+fixes. Those fixes and enabling `TCP_NODELAY` on macOS left both release
+executable sizes unchanged.
+
+| Metric | Baseline | First build | Release (`s`) | `z` |
+|---|---:|---:|---:|---:|
+| Executable (B) | 1,018,621 | 1,384,914 | 901,490 | 705,234 |
+| Downloads for five equivalent share links | 4 | 1 | 1 | 1 |
+| Cached downloads per second | 31,666 | 31,628 | 32,080 | 28,522 |
+| Health checks per second | 152,574 | 153,692 | 153,552 | 130,850 |
+| One-byte cache hit (ms) | 0.194 | 0.199 | 0.198 | 0.200 |
+| Stub cache miss (ms) | 5.47 | 5.39 | 5.34 | 5.36 |
+| 8 MiB cached transfer (ms) | 2.88 | 2.81 | 2.70 | 3.10 |
+| Uncached local yt-dlp download (ms) | 278.76 | 280.05 | 279.19 | 280.47 |
+| `/info` request (ms) | 7.12 | 5.96 | 5.86 | 5.96 |
+| Server RSS after `/info` (MiB) | 26.65 | 15.27 | 14.68 | 14.24 |
+| Clear 1,000 objects (ms) | 269.63 | 237.48 | 239.55 | 239.62 |
+| Slowest health check during clear (ms) | 268.11 | 6.17 | 5.92 | 6.71 |
+
+The more aggressive `--opt z` reduced throughput on both eight-client tests.
+The release uses `--opt s` to keep throughput close to the first feature build.
+The timings include client and server overhead. They exclude YouTube
+extraction and CDN delays.
+
+Each round uses 21 timed requests per latency test after warmup. The metadata
+fixture contains 32 formats and 16,000 fragments in 4,993,502 bytes. RSS
+measures memory retained by the server after those requests. The clear test
+starts with 1,000 one-byte objects and pauses 1 ms between health requests.
+ApacheBench sends 16,000 requests per endpoint with eight concurrent clients
+and keep-alive enabled. The yt-dlp test downloads a 64 KiB local fixture three
+times after warmup with the cache disabled.
+
+### Linux range requests
+
+On Linux, Ixian writes headers before calling `sendfile`. For a small file or
+range, the kernel could hold the second write until the client acknowledged
+the first. Accepted connections inherit `TCP_NODELAY` from the listener.
+The compact Linux executable stayed at 1,050,856 bytes.
+
+Six rounds in Linux arm64 Docker rotated the original feature build, the
+compact build with the previous socket settings and the final release.
+Each round used 21 samples after warmup and no external network. The range
+test repeatedly requested bytes 1024–2047 of a cached 64 KiB file on one
+HTTP/1.1 connection. The other file latency tests opened a new connection
+per request. The separate Linux throughput probes used only 256 requests
+per endpoint because of the delay on the two earlier builds.
+The measured delay applies to small responses on reused connections.
+A full video download can be limited by yt-dlp or the upstream network.
+
+| Metric | First build | Compact | Compact + `TCP_NODELAY` |
+|---|---:|---:|---:|
+| 1 KiB range on one connection (ms) | 45.60 | 44.58 | 0.043 |
+| One-byte cache hit (ms) | 0.137 | 0.137 | 0.083 |
+| 8 MiB cached transfer (ms) | 1.95 | 2.02 | 2.01 |
+| `/info` request (ms) | 2.29 | 2.42 | 2.52 |
+| Clear 1,000 objects (ms) | 121.47 | 125.54 | 121.16 |
+| Slowest health check during clear (ms) | 0.877 | 0.732 | 0.889 |
+
+The higher `/info` and 8 MiB medians in the mixed Linux run did not repeat
+in isolation. A follow-up alternated the first and final builds for 20 rounds
+with 41 samples per test. Median `/info` time went from 1.692 to 1.642 ms.
+Both builds served the 8 MiB file in 1.47 ms. These are local results and
+small timing differences can vary between runs.
+
+### Reproduce the build comparison
+
+Run from the repository root with Blood, ApacheBench (`ab`) and `uv`.
+The commands compare the baseline and three builds of the current code.
+The build with default optimization uses the current single URL parser.
+Omit `--load-requests` to run without ApacheBench.
+
+```sh
+mkdir -p target
+baseline=$(mktemp -d "$PWD/target/baseline.XXXXXX")
+git archive 64e5d24 blood | tar -x -C "$baseline"
+(cd "$baseline/blood" && blood pkg fetch && blood build --release -o ../../ixian-v26-before)
+(cd blood && blood pkg fetch \
+  && blood build --release -o ../target/ixian-default \
+  && blood build --release --opt s --lto full -o ixian \
+  && blood build --release --opt z --lto full -o ../target/ixian-z)
+version=$(sed -n 's/^ARG YTDLP_VERSION=//p' Dockerfile)
+uv run --python 3.12 --no-project --isolated --with "yt-dlp==$version" \
+  python tests/bench_blood.py target/ixian-v26-before target/ixian-default blood/ixian target/ixian-z \
+  --rounds 8 --samples 21 --entries 1000 --load-requests 16000 --real-samples 3
+```
 
 ## YouTube download latency
 

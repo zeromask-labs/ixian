@@ -10,51 +10,98 @@ priv fn tracking(k: str) -> bool {
     }
 }
 
-priv fn normalize(url: http.Url, host: str, platform: str) -> str {
-    let target = split(url.target, "?")
-    let path = target.before
-    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+@derive(Eq, Ord)
+priv struct QueryPair {
+    key: str
+    value: str
+}
+
+// The HTTP parser has already checked the scheme, authority and request
+// target. Split before decoding so %2F cannot create a path separator.
+priv fn cache_segments(path: str) -> Vec<str> {
     let parts = path.split("/")
-    let id = ""
-    if platform == "youtube" && parts.len() > 1 {
-        if host == "youtu.be" || host.ends_with(".youtu.be") { id = decode(parts[1], false) }
-        else if parts.len() > 2 && (parts[1] == "shorts" || parts[1] == "embed" || parts[1] == "live") {
-            id = decode(parts[2], false)
+    let count: u64 = 0
+    for i in 1..parts.len() {
+        let segment = decode(parts[i], false)
+        if segment == "." { continue }
+        if segment == ".." {
+            if count > 0 { count -= 1 }
+            continue
         }
+        // Empty interior segments matter, including before a "..".
+        parts[count] = move segment
+        count += 1
     }
-    let result = "https://$platform.com"
-    if url.port != 443 && !(url.port == 80 && url.scheme == http.Scheme.Http) { result.push(":${url.port}") }
-    let params: Vec<str> = []
+    while count > 0 && parts[count - 1].is_empty() { count -= 1 }
+    parts.truncate(count)
+    parts
+}
+
+priv fn youtube_id(host: str, parts: [str]) -> str {
+    let expect_id = host == "youtu.be" || host.ends_with(".youtu.be")
+    for part in parts {
+        if part.is_empty() { continue }
+        if expect_id { return part.clone() }
+        if part != "shorts" && part != "embed" && part != "live" { break }
+        expect_id = true
+    }
+    ""
+}
+
+// Rust's Url::set_path keeps brackets, caret and pipe. A decoded slash
+// within a segment must still be escaped, unlike a path separator.
+priv fn push_segment(mut result: str, segment: str) {
+    let start: u64 = 0
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if b != '/' && b != '[' && b != ']' && b != '^' && b != '|' { continue }
+        std.enc.push_percent(mut result, segment[start..i], .Path)
+        if b == '/' { result.push("%2F") } else { result.push(segment[i..i+1]) }
+        start = i + 1
+    }
+    std.enc.push_percent(mut result, segment[start..segment.len()], .Path)
+}
+
+priv fn normalize(url: http.Url, platform: str) -> str {
+    let target = split(url.target, "?")
+    let parts = cache_segments(target.before)
+    let id = if platform == "youtube" { youtube_id(url.host, parts) } else { "" }
+    // Rust folds youtu.be and www.youtu.be, but retains other short-link origins.
+    let result = if url.host.ends_with(".youtu.be") && url.host != "www.youtu.be" {
+        http.origin(url)
+    } else {
+        let origin = "https://$platform.com"
+        if url.port != 443 && !(url.scheme is .Http && url.port == 80) { origin.push(":${url.port}") }
+        origin
+    }
+    let params: Vec<QueryPair> = []
     if !id.is_empty() {
         result.push("/watch")
-        let pair = "v="
-        std.enc.push_percent(mut pair, id, .Form)
-        params.push(move pair)
+        params.push(QueryPair { key: "v", value: id.clone() })
+    } else if parts.is_empty() {
+        result.push("/")
     } else {
-        for i in 1..parts.len() {
+        for segment in parts {
             result.push("/")
-            let segment = decode(parts[i], false)
-            let encoded = ""
-            std.enc.push_percent(mut encoded, segment, .Path)
-            result.push(encoded.replace("/", "%2F"))
+            push_segment(mut result, segment)
         }
-        if path.is_empty() { result.push("/") }
     }
-    for raw in target.after.split("&") {
-        if raw.is_empty() { continue }
-        let kv = split(raw, "=")
-        let key = decode(kv.before, true)
-        if tracking(lower(key)) || (key == "v" && !id.is_empty()) { continue }
-        let pair = ""
-        std.enc.push_percent(mut pair, key, .Form)
-        pair.push("=")
-        std.enc.push_percent(mut pair, decode(kv.after, true), .Form)
-        params.push(move pair)
+    if !target.after.is_empty() {
+        for raw_pair in target.after.split("&") {
+            if raw_pair.is_empty() { continue }
+            let kv = split(raw_pair, "=")
+            let key = decode(kv.before, true)
+            if tracking(lower(key)) || (key == "v" && !id.is_empty()) { continue }
+            params.push(QueryPair { key, value: decode(kv.after, true) })
+        }
     }
-    if !params.is_empty() {
-        params.sort()
-        result.push("?")
-        result.push(std.text.join(params, "&"))
+    // Rust sorts decoded (key, value) tuples before form encoding.
+    params.sort()
+    for i in 0..params.len() {
+        result.push(if i == 0 { "?" } else { "&" })
+        std.enc.push_percent(mut result, params[i].key, .Form)
+        result.push("=")
+        std.enc.push_percent(mut result, params[i].value, .Form)
     }
     result
 }
@@ -88,4 +135,42 @@ test "share links, overrides and cookies" {
     assert cache_key(a) == cache_key(b)
     b.jar = "cookie"
     assert cache_key(a) != cache_key(b)
+}
+
+test "equivalent YouTube paths and queries reuse the Rust cache key" {
+    let expected = "https://youtube.com/watch?a=1&a=2&v=clip"
+    for raw in [
+        "https://www.youtube.com/a/%2e%2E/watch?v=clip&a=2&a=1#ignore",
+        "https://youtube.com/%73horts//clip?v=ignored&a=1&a=2",
+        "https://youtu.be//clip?si=share&a=2&a=1",
+        "http://www.youtube.com:80/embed/clip/?a=2&a=1",
+    ] {
+        let obj = std.json.object()
+        obj.push("url", .Str(raw.clone()))
+        let spec = parse(obj.finish(), false, Config {})?
+        assert spec.canonical == expected
+        assert spec.url == raw
+    }
+}
+
+test "cache keys sort decoded query pairs and distinguish path separators" {
+    assert normalize(http.parse_url("https://x.com///#ignored")?, "x") == "https://x.com/"
+    let a = parse(json_body(r#"{"url":"https://x.com:8443/user/a%2fb/?q=%C3%A9&q=x&q=+&qa=1"}"#)?, false, Config {})?
+    assert a.canonical == "https://x.com:8443/user/a%2Fb?q=+&q=x&q=%C3%A9&qa=1"
+    let b = parse(json_body(r#"{"url":"https://x.com/a%252Fb"}"#)?, false, Config {})?
+    assert b.canonical == "https://x.com/a%252Fb"
+    let c = parse(json_body(r#"{"url":"https://youtu.be/a%2Fb?si=x"}"#)?, false, Config {})?
+    assert c.canonical == "https://youtube.com/watch?v=a%2Fb"
+}
+
+test "cache paths resolve dot segments once and keep nondefault ports" {
+    assert normalize(http.parse_url("https://x.com/../a//%2E./b/./c/")?, "x") == "https://x.com/a/b/c"
+    assert normalize(http.parse_url("https://x.com:80/a//%252e%252e/b")?, "x") == "https://x.com:80/a//%252e%252e/b"
+    assert normalize(http.parse_url("http://x.com:443/a/%2e/../..?q=..#frag")?, "x") == "https://x.com/?q=.."
+}
+
+test "cache paths match Rust path punctuation and short-link origins" {
+    assert normalize(http.parse_url("https://x.com/%C3%A9%5Ba%5D%5E%7C%2f%255B")?, "x") == "https://x.com/%C3%A9[a]^|%2F%255B"
+    assert normalize(http.parse_url("http://m.youtu.be:443/clip")?, "youtube") == "http://m.youtu.be:443/watch?v=clip"
+    assert normalize(http.parse_url("https://www.youtu.be/clip")?, "youtube") == "https://youtube.com/watch?v=clip"
 }

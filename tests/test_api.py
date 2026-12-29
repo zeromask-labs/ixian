@@ -10,7 +10,8 @@ from http.client import HTTPConnection
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from server import request, serve
+from bench_cache import populate
+from server import request, serve, server_process
 
 STUB = r"""#!/bin/sh
 set -eu
@@ -106,6 +107,22 @@ class Api(unittest.TestCase):
             self.assertNotIn("secret", json.dumps(info))
             self.assertEqual(request(base, "/cache/stats")["entries"], 0)
 
+    def test_share_links_and_distinct_path_segments(self):
+        with self.server() as base:
+            for url in [
+                "https://youtube.com/watch?v=clip",
+                "https://youtu.be/clip?si=share",
+                "https://youtube.com/a/%2e%2E/watch?v=clip#t=1",
+                "https://www.youtube.com/%73horts/clip/?utm_source=link",
+                "https://www.youtube.com/live//clip/",
+                "https://x.com/a%2Fb",
+                "https://x.com/a%252Fb",
+                "https://x.com/a/b",
+            ]:
+                self.assertEqual(request(base, "/download", {"url": url}), b"contents")
+            stats = request(base, "/cache/stats")
+            self.assertEqual((stats["entries"], stats["hits"]), (4, 4))
+
     def test_range_conditional_restart_and_lru(self):
         with self.server(CACHE_MAX_BYTES="16") as base:
             status, headers, data = call(base, GET)
@@ -124,6 +141,41 @@ class Api(unittest.TestCase):
             request(base, GET)
             stats = request(base, "/cache/stats")
             self.assertEqual((stats["entries"], stats["hits"], stats["evictions"]), (2, 1, 1))
+
+    def test_multi_batch_clears_and_restart(self):
+        with self.server(BLOOD_THREADS="1") as base:
+            for i in range(50):
+                request(base, "/download", {"url": f"https://youtu.be/clip{i}"})
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda _: call(base, "/cache", "DELETE"), range(2)))
+            self.assertTrue(all(status == 200 for status, _, _ in results))
+            self.assertEqual(sum(body["cleared"] for _, _, body in results), 50)
+            self.assertEqual(sum(body["bytes"] for _, _, body in results), 400)
+            self.assertEqual(request(base, "/cache/stats")["entries"], 0)
+            self.assertFalse(list((self.cache / "staging").iterdir()))
+            self.assertEqual(request(base, GET), b"contents")
+        with self.server() as base:
+            self.assertEqual(request(base, "/cache/stats")["entries"], 1)
+
+    @unittest.skipUnless(os.environ.get("IXIAN_TEST_BLOOD"), "Blood cache cleanup")
+    def test_shutdown_during_cache_clear(self):
+        populate(self.cache, 1000)
+        with server_process(self.root, STUB, cache=self.cache) as (base, process):
+            clients = [HTTPConnection(urlsplit(base).netloc, timeout=5) for _ in range(2)]
+            for conn in clients:
+                self.addCleanup(conn.close)
+                conn.request("DELETE", "/cache")
+            # The snapshot is out of the live index while batches are being removed.
+            wait_until(lambda: request(base, "/cache/stats")["entries"] == 0)
+            process.terminate()
+            for conn in clients:
+                response = conn.getresponse()
+                self.assertEqual(response.status, 503)
+                self.assertEqual(json.loads(response.read())["code"], 503)
+        self.assertFalse(list((self.cache / "staging").iterdir()))
+        remaining = len(list((self.cache / "objects").iterdir()))
+        with self.server() as base:
+            self.assertEqual(request(base, "/cache/stats")["entries"], remaining)
 
     def test_admin_auth_and_cookie_partition(self):
         with self.server(IXIAN_TOKEN="testing") as base:
@@ -198,6 +250,12 @@ class Api(unittest.TestCase):
                          {"Content-Type": "application/json"}, encode_chunked=True)
             sock = conn.sock
             self.assertEqual(conn.getresponse().read(), b"contents")
+            for offset in range(3):
+                conn.request("GET", GET, headers={"Range": f"bytes={offset}-{offset}"})
+                self.assertIs(conn.sock, sock)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 206)
+                self.assertEqual(response.read(), b"contents"[offset:offset + 1])
             conn.request("GET", "/healthz")
             self.assertIs(conn.sock, sock)
             self.assertEqual(json.loads(conn.getresponse().read())["active_jobs"], 0)

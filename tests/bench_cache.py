@@ -46,6 +46,16 @@ def measure(call, samples):
     return round(median(timings), 3)
 
 
+def rss_kib(process):
+    # The Debian runtime image has procfs but no ps executable.
+    status = Path(f"/proc/{process.pid}/status")
+    if status.is_file():
+        for line in status.read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(process.pid)]))
+
+
 def benchmark(entries, samples, binary=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -77,9 +87,7 @@ def benchmark(entries, samples, binary=None):
                 raise RuntimeError("expected warm cache hits")
             if binary is not None:
                 # Sample the server alone, after the last child has exited.
-                result["rss_kib"] = int(subprocess.check_output(
-                    ["ps", "-o", "rss=", "-p", str(process.pid)]
-                ))
+                result["rss_kib"] = rss_kib(process)
 
             # Pair every hit with a new health request. A single background
             # poller can miss nearly all the samples in a short benchmark.

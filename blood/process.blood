@@ -144,43 +144,98 @@ priv fn command(cfg: Config, spec: Spec, dir: str, job: bool) -> std.NonEmptyVec
     args
 }
 
-priv fn pick(mut out: std.json.Writer, obj: std.json.Value, keys: [str]) {
-    for k in keys {
-        if obj.get_view(k) is .Some(value) { out.field(k, value) }
-        else { out.field_null(k) }
-    }
+// Only retain fields exposed by /info. Large fragment lists, descriptions and
+// signed URLs are still validated, but never become a second in-memory tree.
+@derive(std.Json)
+priv struct InfoFormat {
+    height: std.json.Value = .Null
+    ext: std.json.Value = .Null
+    vcodec: std.json.Value = .Null
+    acodec: std.json.Value = .Null
+    filesize: std.json.Value = .Null
 }
 
-priv fn project_metadata(obj: std.json.Value) -> str {
-    let out = std.json.Writer.new()
-    out.begin_object()
-    pick(mut out, obj, ["title", "duration", "thumbnail", "uploader"])
-    if obj.get_view("is_live") is .Some(live) { out.field("is_live", live) }
-    else { out.field_bool("is_live", false) }
-    out.key("formats")
-    out.begin_array()
-    if obj.get_view("formats") is .Some(formats) && formats.is_array() {
-        for i in 0..formats.len() {
-            let .Some(format) = formats.at_view(i) else { continue }
-            out.begin_object()
-            pick(mut out, format, ["height", "ext", "vcodec", "acodec", "filesize"])
-            out.end_object()
-        }
-    }
-    out.end_array()
-    out.end_object()
-    out.finish()
+@derive(std.Json)
+priv struct VideoInfo {
+    title: std.json.Value = .Null
+    duration: std.json.Value = .Null
+    thumbnail: std.json.Value = .Null
+    uploader: std.json.Value = .Null
+    is_live: std.json.Value = .Bool(false)
+    formats: Vec<InfoFormat> = []
 }
 
-priv fn metadata(text: str) -> str fails { Problem } {
-    let obj = std.json.Value.parse(text) ?? fail Problem { code: 502, message: "yt-dlp returned invalid JSON" }
-    if obj.get_view("entries") is .Some(entries) && entries.is_array() {
-        for i in 0..entries.len() {
-            let .Some(entry) = entries.at_view(i) else { continue }
-            if entry.is_object() { return project_metadata(entry) }
+priv fn read_formats(mut p: std.json.Pull) -> Vec<InfoFormat> fails { std.json.Bad } {
+    let formats: Vec<InfoFormat> = []
+    if p.peek_kind()? != .Array { p.skip_value()?; return formats }
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(kind) {
+        let format = InfoFormat {}
+        if kind == .Object {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(key) {
+                match std.json.key_str(key)? {
+                    "height" => format.height = p.decode<std.json.Value>()?,
+                    "ext" => format.ext = p.decode<std.json.Value>()?,
+                    "vcodec" => format.vcodec = p.decode<std.json.Value>()?,
+                    "acodec" => format.acodec = p.decode<std.json.Value>()?,
+                    "filesize" => format.filesize = p.decode<std.json.Value>()?,
+                    _ => p.skip_value()?,
+                }
+            }
+        } else { p.skip_value()? }
+        formats.push(move format)
+    }
+    formats
+}
+
+priv fn read_info(mut p: std.json.Pull, playlist: bool) -> VideoInfo fails { std.json.Bad } {
+    let info = VideoInfo {}
+    if p.peek_kind()? != .Object { p.skip_value()?; return info }
+    let entry: Option<VideoInfo> = .None
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        match std.json.key_str(key)? {
+            "title" => info.title = p.decode<std.json.Value>()?,
+            "duration" => info.duration = p.decode<std.json.Value>()?,
+            "thumbnail" => info.thumbnail = p.decode<std.json.Value>()?,
+            "uploader" => info.uploader = p.decode<std.json.Value>()?,
+            "is_live" => info.is_live = p.decode<std.json.Value>()?,
+            "formats" => info.formats = read_formats(mut p)?,
+            "entries" if playlist => {
+                entry = .None
+                if p.peek_kind()? != .Array { p.skip_value()?; continue }
+                p.enter_array()?
+                while p.next_elem_kind()? is .Some(kind) {
+                    if entry.is_none() && kind == .Object { entry = .Some(read_info(mut p, false)?) }
+                    else { p.skip_value()? }
+                }
+            },
+            _ => p.skip_value()?,
         }
     }
-    project_metadata(obj)
+    entry ?? info
+}
+
+priv fn project_metadata(text: [u8]) -> str fails { Problem } {
+    let p = std.json.Pull.new(text)
+    let invalid = Problem { code: 502, message: "yt-dlp returned invalid JSON" }
+    let info = read_info(mut p, true) ?? fail invalid
+    if !p.at_end() { fail invalid }
+    std.json.encode(info)
+}
+
+priv fn metadata(stdout: [u8]) -> str fails { Problem } {
+    // Pull validates UTF-8 while reading. Only repair bad bytes if parsing
+    // fails, so a valid manifest needs no separate UTF-8 scan.
+    let text = std.bytes.trim_ascii(stdout)
+    match try project_metadata(text) {
+        .Ok(result) => result,
+        .Err(err) => {
+            if std.bytes.is_valid_utf8(text) { fail err }
+            project_metadata(std.text.from_utf8_lossy(text))?
+        },
+    }
 }
 
 priv fn compatible(text: str) -> bool {
@@ -312,5 +367,20 @@ test "spawn reports the executable and rejects embedded NULs" {
         assert e.kind == "spawn_failed" && e.message == "failed to run /nonexistent/ixian-test"
         let .Err(invalid) = try spawn(argv("/bin/echo", ["a\0b"])) else { assert false; return }
         assert invalid.message == "NUL in argument"
+    }
+}
+
+test "info skips unselected data, honors escaped keys and validates the whole document" {
+    let source = r#"{"title":"root","entries":[1,{"t\u0069tle":"first","title":"last","is_live":null,"formats":[null,{"height":180,"\u0068eight":360,"url":"secret","fragments":[{"url":"secret"}]}]},{"title":"next"}],"title":"playlist"}"#
+    let text = metadata(source)?
+    let obj = json_body(text)?
+    assert !text.contains("secret") && field(obj, "title").as_str() == .Some("last")
+    assert field(obj, "is_live").is_null()
+    let formats = field(obj, "formats")
+    assert formats.len() == 2 && field(formats.at(0)?, "height").is_null()
+    assert field(formats.at(1)?, "height").as_u64() == .Some(360)
+    for malformed in [r#"{"title":1true}"#, r#"{"entries":[{},{"ignore":[1,]}]}"#, "{}{}", ""] {
+        let .Err(err) = try metadata(malformed) else { assert false; return }
+        assert err.code == 502
     }
 }

@@ -40,6 +40,7 @@ priv struct Server {
     pending: Vec<Work> = []
     history: Map<str, Job> = Map.new()
     peers: Vec<Client> = []
+    clears: Vec<Client> = []
 }
 
 priv fn snapshot(j: Job, position: u64) -> str {
@@ -147,8 +148,7 @@ priv fn advance(mut w: Work, cfg: Config, mut buf: [u8]) -> bool needs { Runtime
         }
         return false
     }
-    let output = if rc == 0 { std.mem.take(mut w.process.stdout).into_str_lossy() } else { "" }
-    let stdout = output.trim_view()
+    let stdout = std.mem.take(mut w.process.stdout)
     let stderr = if rc == 0 { "" } else { std.mem.take(mut w.process.stderr).into_str_lossy().trim() }
     if stderr.len() > 65536 { stderr = stderr[0..stderr.floor_char_boundary(65536)].clone() }
     match w.stage {
@@ -179,7 +179,7 @@ priv fn advance(mut w: Work, cfg: Config, mut buf: [u8]) -> bool needs { Runtime
                 return true
             }
             let path = if w.job.id.is_empty() {
-                output_file(dir, stdout, w.spec.item)?
+                output_file(dir, stdout.into_str_lossy().trim_view(), w.spec.item)?
             } else {
                 let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/path.txt", 1048576) ?? std.bytes.Bytes.new()
                 output_file(dir, data.into_str() ?? "", w.spec.item)?
@@ -195,7 +195,7 @@ priv fn advance(mut w: Work, cfg: Config, mut buf: [u8]) -> bool needs { Runtime
             }
             true
         },
-        .Probe => finish_video(mut w, cfg, rc == 0 && compatible(stdout))?,
+        .Probe => finish_video(mut w, cfg, rc == 0 && compatible(stdout.into_str_lossy().trim_view()))?,
         .Convert => {
             if rc != 0 { fail Problem { code: 502, message: "quicktime conversion failed: $stderr" } }
             remove_file(w.job.media.path)

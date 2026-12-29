@@ -29,7 +29,8 @@ ENV BLOOD_CC=clang-16 PATH="/opt/blood:${PATH}"
 COPY blood/package.blood blood/package.lock blood/posix.c ./
 RUN blood --version && blood pkg fetch
 COPY blood/*.blood ./
-RUN blood test && blood check && blood lint && blood build -o /app/ixian
+RUN blood test && blood check && blood lint \
+    && blood build --release --opt s --lto full -o /app/ixian
 
 FROM node:24-bookworm-slim AS runtime
 

@@ -193,7 +193,7 @@ priv fn parse(obj: std.json.Value, info: bool, cfg: Config) -> Spec fails { Prob
     }
     let jar = field(field(obj, "cookies"), platform).as_str() ?? option(obj, "${platform}_cookies")?
     if jar.len() > 262144 { fail Problem { code: 413, message: "cookies exceed the 262144 byte limit" } }
-    let canonical = normalize(url, host, platform)
+    let canonical = if info { "" } else { normalize(url, platform) }
     let spec = Spec { url: raw, platform, canonical, timeout, info, jar }
     spec.youtube_fast = cfg.youtube_fast && spec.platform == "youtube"
     if info { return spec }

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -78,6 +79,9 @@ int ix_listen(const char *host, size_t n, uint16_t port) {
     if (fd < 0)
       continue;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    // Accepted sockets inherit this. A small sendfile after the headers
+    // would otherwise wait for a delayed ACK on a persistent connection.
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (!bind(fd, p->ai_addr, p->ai_addrlen) && !listen(fd, 128))
       break;
     close(fd);

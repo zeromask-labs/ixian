@@ -87,6 +87,10 @@ priv struct Cache {
     lock: i32 = -1
     entries: Map<str, Meta>
     dirty: Set<str>
+    clearing: Map<str, Meta> = Map.new()
+    staged: Vec<str> = []
+    cleared: u64 = 0
+    cleared_bytes: u64 = 0
     ttl: u64 = 0
     budget: u64 = 0
     bytes: u64 = 0
@@ -117,16 +121,31 @@ priv fn expired(m: Meta, ttl: u64, seconds: u64) -> bool {
     ttl > 0 && seconds > m.created && seconds - m.created > ttl
 }
 
-priv fn discard_entry(mut c: Cache, key: str) needs { Runtime } {
-    let .Some(m) = c.entries.remove(key) else { return }
-    let _ = c.by_use.remove(IndexKey { stamp: m.last_used, key: key.clone() })
-    let _ = c.by_age.remove(IndexKey { stamp: m.created, key: key.clone() })
-    c.bytes -= m.size
-    let _ = c.dirty.remove(key)
+// Renaming under the cache lock makes the retired path independent of any
+// subsequent download of the same key. Only these unique paths go to a task.
+priv fn detach(mut c: Cache, key: str) needs { Runtime } fails { std.sys.IoError } {
     let dir = "${c.dir}/objects/$key"
     let tmp = "${c.dir}/staging/ixian-${uuid()}"
-    std.sys.Fs.rename(dir, tmp) ?? return
+    std.sys.Fs.rename(dir, tmp) catch {
+        err => { if err.kind != .NotFound || std.sys.Fs.exists(dir)? { fail err } },
+    }
+    let _ = c.dirty.remove(key)
+    if c.clearing.remove(key) is .Some(m) {
+        c.cleared += 1
+        c.cleared_bytes += m.size
+        c.staged.push(move tmp)
+        return
+    }
+    if c.entries.remove(key) is .Some(m) {
+        let _ = c.by_use.remove(IndexKey { stamp: m.last_used, key: key.clone() })
+        let _ = c.by_age.remove(IndexKey { stamp: m.created, key: key.clone() })
+        c.bytes -= m.size
+    }
     purge(tmp)
+}
+
+priv fn discard_entry(mut c: Cache, key: str) -> bool needs { Runtime } {
+    (try detach(mut c, key)).is_ok()
 }
 
 priv fn index_entry(mut c: Cache, move m: Meta) {
@@ -142,12 +161,12 @@ priv fn trim_cache(mut c: Cache) needs { Runtime } {
     while c.ttl != 0 {
         let .Some(first) = c.by_age.first_cloned() else { break }
         if first.stamp >= seconds || seconds - first.stamp <= c.ttl { break }
-        discard_entry(mut c, first.key)
+        if !discard_entry(mut c, first.key) { break }
         c.evictions += 1
     }
     while c.budget > 0 && c.bytes > c.budget {
         let .Some(first) = c.by_use.first_cloned() else { break }
-        discard_entry(mut c, first.key)
+        if !discard_entry(mut c, first.key) { break }
         c.evictions += 1
     }
 }
@@ -155,22 +174,43 @@ priv fn trim_cache(mut c: Cache) needs { Runtime } {
 priv fn flush_cache(mut c: Cache) needs { Runtime } {
     let dirty = std.mem.replace(mut c.dirty, move Set.new())
     for key in dirty.items_view() {
-        if c.entries.get_view(key) is .Some(m) {
-            std.sys.Fs.write_atomic("${c.dir}/objects/$key/meta.json", std.json.encode(m)) ?? { let _ = c.dirty.insert(key.clone()) }
-        }
+        // Shutdown can interrupt a clear before every old object is renamed.
+        let m = c.entries.get_view(key) ?? (c.clearing.get_view(key) ?? continue)
+        std.sys.Fs.write_atomic("${c.dir}/objects/$key/meta.json", std.json.encode(m)) ?? { let _ = c.dirty.insert(key.clone()) }
     }
     trim_cache(mut c)
 }
 
-priv fn clear_cache(mut c: Cache) -> str needs { Runtime } {
-    if c.lock < 0 { return r#"{"enabled":false,"cleared":0}"# }
-    let n = c.entries.len()
-    let bytes = c.bytes
-    while c.entries.len() > 0 {
-        let key = c.entries.keys_view()[0].clone()
-        discard_entry(mut c, key)
+// Move the entire old index out of the active cache. New publications
+// have their own LRU and byte budget while the worker removes old files.
+priv fn begin_clear(mut c: Cache) {
+    c.cleared = 0
+    c.cleared_bytes = 0
+    c.clearing = std.mem.replace(mut c.entries, move Map.new())
+    c.by_use = std.BTreeSet.new()
+    c.by_age = std.BTreeSet.new()
+    c.bytes = 0
+}
+
+// Limit foreground renames between polls, including on a single worker.
+priv const CLEAR_BATCH: u64 = 24
+
+priv fn detach_batch(mut c: Cache) needs { Runtime } {
+    let attempts = c.staged.len()
+    while attempts < CLEAR_BATCH && !c.clearing.is_empty() {
+        attempts += 1
+        let key = c.clearing.keys_view()[0].clone()
+        detach(mut c, key) ?? {
+            // A failed rename leaves the object in place. Restore it to
+            // the active index and don't keep retrying it in this clear.
+            if c.clearing.remove(key) is .Some(m) { index_entry(mut c, move m) }
+            std.sys.Stdio.eprintln("ixian: cannot detach cache entry")
+        }
     }
-    "{\"enabled\":true,\"cleared\":$n,\"bytes\":$bytes}"
+}
+
+priv fn reap_files(paths: Vec<str>) needs { std.sys.Fs } {
+    for path in paths { purge(path) }
 }
 
 priv fn load_cache(mut c: Cache, dir: str) needs { Runtime } fails { std.sys.IoError, Problem } {
@@ -213,7 +253,7 @@ priv fn lookup(mut c: Cache, key: str, platform: str) -> Option<Media> needs { R
     let .Some(m) = c.entries.lookup(key) else { return .None }
     let path = "${c.dir}/objects/$key/${m.file}"
     if m.platform != platform || expired(m, c.ttl, epoch()) || !valid_file(path, m.size) {
-        discard_entry(mut c, key)
+        let _ = discard_entry(mut c, key)
         return .None
     }
     c.hits += 1
@@ -228,6 +268,11 @@ priv fn lookup(mut c: Cache, key: str, platform: str) -> Option<Media> needs { R
 
 priv fn publish(mut c: Cache, key: str, platform: str, media: Media) needs { Runtime } fails { std.sys.IoError, Problem } {
     if key.is_empty() || (c.budget > 0 && media.size > c.budget) { return }
+    // A previous failed detach leaves the old object indexed. Never count
+    // two versions of the same key if the filesystem becomes writable again.
+    if c.clearing.contains(key) || c.entries.contains(key) {
+        if !discard_entry(mut c, key) { fail internal("cannot replace cache entry") }
+    }
     let tmp = "${c.dir}/staging/ixian-${uuid()}"
     std.sys.Fs.create_dir_mode(tmp, 448)?
     errdefer purge(tmp)
@@ -271,8 +316,95 @@ test "cache and scratch leases" {
         release(mut s)
         flush_cache(mut cache)
         assert cache.bytes == 4
-        let _ = clear_cache(mut cache)
+        begin_clear(mut cache)
+        detach_batch(mut cache)
+        reap_files(std.mem.take(mut cache.staged))
         assert cache.bytes == 0
         Os.close(cache.lock)
+    }
+}
+
+test "a clear never removes a concurrent replacement or an unrelated file" {
+    provide { Os, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ixian-clear")?
+        defer tmp.close_quiet()
+        let c = Cache { entries: Map.new(), dirty: Set.new() }
+        load_cache(mut c, tmp.path())?
+        defer Os.close(c.lock)
+        let unrelated = "${c.dir}/objects/unrelated"
+        std.sys.Fs.write_atomic(unrelated, "keep")?
+        let file = "${c.dir}/clip.mp4"
+        std.sys.Fs.write_atomic(file, "old")?
+        let media = Media { path: file, name: "clip.mp4", size: 3, mime: "video/mp4" }
+        let key = digest("clip")
+        publish(mut c, key, "youtube", media)?
+        publish(mut c, digest("other"), "youtube", media)?
+        begin_clear(mut c)
+        assert lookup(mut c, key, "youtube").is_none()
+        detach_batch(mut c)
+        let paths = std.mem.take(mut c.staged)
+        assert paths.len() == 2
+        std.sys.Fs.write_atomic(media.path, "new")?
+        publish(mut c, key, "youtube", media)?
+        reap_files(paths)
+        assert c.clearing.is_empty() && c.cleared == 2 && c.cleared_bytes == 6
+        assert c.bytes == 3 && c.entries.len() == 1
+        let .Some(hit) = lookup(mut c, key, "youtube") else { assert false; return }
+        assert std.sys.Fs.read_text(hit.path)? == "new"
+        assert std.sys.Fs.read_text(unrelated)? == "keep"
+    }
+}
+
+test "a clear releases its byte budget before detaching files" {
+    provide { Os, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ixian-clear-budget")?
+        defer tmp.close_quiet()
+        let c = Cache { entries: Map.new(), dirty: Set.new(), budget: 6 }
+        load_cache(mut c, tmp.path())?
+        defer Os.close(c.lock)
+        let media = Media { path: "${c.dir}/clip.mp4", name: "clip.mp4", size: 3, mime: "video/mp4" }
+        std.sys.Fs.write_atomic(media.path, "old")?
+        let key = digest("clip")
+        publish(mut c, key, "youtube", media)?
+        publish(mut c, digest("other"), "youtube", media)?
+        begin_clear(mut c)
+        std.sys.Fs.write_atomic(media.path, "new")?
+        publish(mut c, digest("one"), "youtube", media)?
+        assert c.evictions == 0 && c.clearing.len() == 2 && c.cleared == 0
+        assert c.bytes == 3 && c.entries.len() == 1
+        publish(mut c, key, "youtube", media)?
+        assert c.evictions == 0 && c.cleared == 1 && c.clearing.len() == 1
+        publish(mut c, digest("two"), "youtube", media)?
+        assert c.evictions == 1 && c.bytes == 6 && c.entries.len() == 2
+        assert lookup(mut c, digest("one"), "youtube").is_none()
+        detach_batch(mut c)
+        reap_files(std.mem.take(mut c.staged))
+        assert c.cleared == 2 && c.cleared_bytes == 6 && c.evictions == 1
+        let .Some(hit) = lookup(mut c, key, "youtube") else { assert false; return }
+        assert std.sys.Fs.read_text(hit.path)? == "new"
+    }
+}
+
+test "failed cache clear renames leave the entry usable and uncounted" {
+    provide { Os, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ixian-clear-error")?
+        defer tmp.close_quiet()
+        let c = Cache { entries: Map.new(), dirty: Set.new() }
+        load_cache(mut c, tmp.path())?
+        defer Os.close(c.lock)
+        let media = Media { path: "${c.dir}/clip.mp4", name: "clip.mp4", size: 3, mime: "video/mp4" }
+        std.sys.Fs.write_atomic(media.path, "old")?
+        let key = digest("clip")
+        publish(mut c, key, "youtube", media)?
+        assert lookup(mut c, key, "youtube").is_some()
+        begin_clear(mut c)
+        std.sys.Fs.rename("${c.dir}/staging", "${c.dir}/moved")?
+        flush_cache(mut c)
+        let raw = std.sys.Fs.read_text("${c.dir}/objects/$key/meta.json")?
+        assert std.json.decode<Meta>(raw)?.last_used == c.stamp
+        detach_batch(mut c)
+        assert c.clearing.is_empty() && c.staged.is_empty() && c.cleared == 0
+        assert c.bytes == 3 && c.entries.len() == 1 && c.evictions == 0
+        assert lookup(mut c, key, "youtube").is_some()
     }
 }

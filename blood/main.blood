@@ -100,7 +100,7 @@ priv fn configure() -> Config needs { std.sys.Env, std.sys.Fs } {
 }
 
 pub fn main() -> u8 {
-    provide { Os, std.sys.Host } {
+    provide { Os, std.sys.Host, std.tasks.PoolTasks } {
         let wake = Os.init()
         if wake < 0 { std.sys.Stdio.eprintln("ixian: cannot create signal pipe"); return 1 }
         let cfg = configure()
