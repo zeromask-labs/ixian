@@ -6,7 +6,7 @@ Self-hosted yt-dlp server in Rust — one HTTP API for video, audio and metadata
 
 ```sh
 docker run -d --init --name ixian -p 127.0.0.1:3000:3000 --restart unless-stopped \
-  ghcr.io/zeromask-labs/ixian:latest
+  ghcr.io/zeromask1337/ixian:latest
 ```
 
 [API](docs/api.md) · [Cookies](docs/cookies.md) · [Deployment](docs/deployment.md) · [iPhone Shortcut](docs/apple-shortcut.md) · [Development](docs/development.md)

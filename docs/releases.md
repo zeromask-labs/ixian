@@ -52,9 +52,8 @@ signed-in Mac:
 
 ## What the release pipeline guarantees
 
-- Both native runners (`ubuntu-latest` for `amd64`, `ubuntu-24.04-arm` for
-  `arm64`) verify image labels, SBOM, provenance attestations, and `/healthz`
-  before assembling the OCI index.
+- Native Blacksmith runners for `amd64` and `arm64` verify image labels, SBOM,
+  provenance attestations, and `/healthz` before assembling the OCI index.
 - Immutable GHCR tags (`X.Y.Z` and `vX.Y.Z`) are pushed and verified by digest
   before tagging Git and publishing the GitHub Release; floating aliases
   (`X.Y` and `latest`) move only after GitHub publication succeeds and never

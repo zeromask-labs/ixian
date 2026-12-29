@@ -12,7 +12,8 @@ import tempfile
 import tomllib
 
 REPO = "zeromask-labs/ixian"
-IMAGE = f"ghcr.io/{REPO}"
+# The published package still lives under its original GHCR owner.
+IMAGE = "ghcr.io/zeromask1337/ixian"
 SHORTCUT_SOURCE = "src/bin/build-shortcut.rs"
 VERSION = r"(?:0|[1-9][0-9]*)"
 STABLE = re.compile(rf"{VERSION}\.{VERSION}\.{VERSION}")
