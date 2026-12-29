@@ -1,0 +1,12 @@
+[package]
+name = "build-shortcut"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "build-shortcut"
+path = "build-shortcut.rs"
+
+[dependencies]
+serde_json = "1"

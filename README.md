@@ -2,27 +2,28 @@
 
 # ixian
 
-Self-hosted yt-dlp server with Rust and [Blood](docs/blood.md) implementations. One HTTP API for video, audio and metadata from YouTube, X, Instagram and TikTok.
+Self-hosted yt-dlp server written in [Blood](docs/blood.md). Download video, audio and metadata from YouTube, X, Instagram and TikTok over HTTP.
 
 ```sh
-docker run -d --init --name ixian -p 127.0.0.1:3000:3000 --restart unless-stopped \
-  ghcr.io/zeromask1337/ixian:latest
+docker compose up --build --wait
+curl -fsS http://127.0.0.1:3000/healthz
 ```
 
 [API](docs/api.md) · [Cookies](docs/cookies.md) · [Deployment](docs/deployment.md) · [iPhone Shortcut](docs/apple-shortcut.md) · [Development](docs/development.md)
 
 </div>
 
-The published image and Compose use Rust. To run it from source, install Rust, yt-dlp and ffmpeg ([requirements](docs/deployment.md#requirements)), then run `cargo run --release`.
-
-To try the experimental Blood server, run `docker build --target blood -t ixian-blood .` and use `ixian-blood` in the command above. See [native builds, compatibility and benchmarks](docs/blood.md).
+Run these commands from the repository root. Compose builds the server from this checkout.
+Look for `"implementation":"blood"` in the health response. Existing installations can
+[upgrade with their current volumes](docs/deployment.md#docker). For a [native build](docs/deployment.md#run),
+install Blood, Clang and the media tools. See the [benchmarks](docs/blood.md#blood-0026-executable-size-and-performance).
 
 ## Let an agent set it up
 
 Copy this into your coding agent:
 
 ```text
-Set up ixian on this machine for me. Prefer Docker Compose with compose.yaml in this repo; if anything fails, fall back to Docker, then build from source. Keep it bound to 127.0.0.1:3000, start it detached, and wait until GET /healthz returns status ok. If I need downloads from private or login-restricted posts, do not ask me to paste cookies or tokens in chat: tell me which platform to log into in my browser, how to export cookies, and show the curl -X PUT http://127.0.0.1:3000/cookies/{platform} command for me to run myself. If I need remote access, tell me to set IXIAN_TOKEN locally; never print it. Finish by reporting the server URL, the health check, how to view logs, and where the cookie volume lives.
+Set up ixian on this machine for me. Run docker compose up --build -d from this checkout. If Compose is unavailable, build the Dockerfile locally or use the native Blood build in docs/deployment.md. Keep it bound to 127.0.0.1:3000, start it detached, and wait until GET /healthz returns status ok and implementation blood. If I need downloads from private or login-restricted posts, do not ask me to paste cookies or tokens in chat: tell me which platform to log into in my browser, how to export cookies, and show the curl -X PUT http://127.0.0.1:3000/cookies/{platform} command for me to run myself. If I need remote access, tell me to set IXIAN_TOKEN locally; never print it. Finish by reporting the server URL, the health check, how to view logs, and where the cookie volume lives.
 ```
 
 ## Features
@@ -73,7 +74,7 @@ Set up ixian on this machine for me. Prefer Docker Compose with compose.yaml in 
 - [Cookies & platform notes](docs/cookies.md) — formats, store, Instagram/TikTok quirks.
 - [Deployment & configuration](docs/deployment.md) — Docker, requirements, env vars, operations, CI.
 - [Apple Shortcut](docs/apple-shortcut.md) — install, usage, signing and release.
-- [Development & testing](docs/development.md) — architecture, Rust/Python/tear tests, benchmarks.
+- [Development & testing](docs/development.md) — architecture, Blood and Python tests, benchmarks.
 - [Releases](https://github.com/zeromask-labs/ixian/releases) · [Issues](https://github.com/zeromask-labs/ixian/issues) · [yt-dlp docs](https://github.com/yt-dlp/yt-dlp#readme)
 
 ## Safety

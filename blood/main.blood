@@ -94,7 +94,7 @@ priv fn configure() -> Config needs { std.sys.Env, std.sys.Fs } {
         timeout: milliseconds("YTDLP_TIMEOUT_MS", 600000), info_timeout: milliseconds("YTDLP_INFO_TIMEOUT_MS", 15000),
         limit: number("MAX_CONCURRENT", 4), queue: number("MAX_QUEUE", 32),
         job_ttl: milliseconds("JOB_TTL_MS", 3600000, 9007199254740991),
-        log: env("RUST_LOG", "info").contains("info"),
+        log: env("IXIAN_LOG", env("RUST_LOG", "info")).contains("info"),
         grace: milliseconds("IXIAN_SHUTDOWN_GRACE_MS", 15000, 9007199254740991),
     }
 }

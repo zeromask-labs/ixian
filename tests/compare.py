@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 
 from bench_cache import STUB, benchmark, measure
-from server import ROOT, TARGET, request, serve
+from server import BINARY, request, serve
 
 
 def check_cache(writer, reader):
@@ -100,8 +100,8 @@ def compare(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rust", type=Path, default=TARGET / "release" / "ixian")
-    parser.add_argument("--blood", type=Path, default=ROOT / "blood" / "ixian")
+    parser.add_argument("--rust", type=Path, required=True, help="pre-migration Rust binary")
+    parser.add_argument("--blood", type=Path, default=BINARY)
     parser.add_argument("--samples", type=int, default=31)
     parser.add_argument("--entries", type=int, nargs="+", default=[0, 1000, 3000])
     parser.add_argument("--rounds", type=int, default=5)

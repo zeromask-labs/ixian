@@ -22,10 +22,11 @@ The shortcut sends the selection to `POST /download`. Server errors show the err
 
 ## Build and sign
 
-`src/bin/build-shortcut.rs` builds and signs the shortcut on macOS using `plutil` and `shortcuts sign`. Public signing also requires an iCloud login.
+`tools/shortcut/build-shortcut.rs` builds and signs the shortcut on macOS using `plutil` and `shortcuts sign`. Public signing also requires an iCloud login.
 
 ```sh
-cargo run --bin build-shortcut        # -> target/ixian.shortcut
+cd tools/shortcut
+cargo run --locked
 open target/ixian.shortcut
 ```
 

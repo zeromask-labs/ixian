@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run only on a trusted, signed-in Mac when src/bin/build-shortcut.rs changed."""
+"""Run only on a trusted, signed-in Mac when tools/shortcut/build-shortcut.rs changed."""
 
 import hashlib
 from pathlib import Path
@@ -20,8 +20,8 @@ if path.exists() or path.is_symlink():
 require(not run("git", "ls-remote", "origin", f"refs/tags/{tag}"), "Tag already exists")
 with tempfile.TemporaryDirectory() as tmp:
     asset = Path(tmp, "ixian.shortcut")
-    subprocess.run(["cargo", "run", "--locked", "--bin", "build-shortcut", "--",
-                    "--out", asset], check=True)
+    subprocess.run(["cargo", "run", "--locked", "--manifest-path", "tools/shortcut/Cargo.toml",
+                    "--", "--out", asset], check=True)
     data = asset.read_bytes()
     checksum = hashlib.sha256(data).hexdigest()
     validate_shortcut(data, checksum)

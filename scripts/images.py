@@ -47,6 +47,8 @@ def smoke(arch, image_id, version, sha):
                 health = json.loads(response.stdout)
                 require(health["status"] == "ok" and health["version"] == version
                         and health["ytdlp_version"], "Unexpected health response")
+                if not os.environ.get("RECOVER_TAG"):
+                    require(health.get("implementation") == "blood", "Expected the Blood server")
                 return
             time.sleep(1)
         subprocess.run(["docker", "logs", container])

@@ -61,7 +61,7 @@ def benchmark(entries, samples, binary=None):
         root = Path(tmp)
         cache = root / "cache"
         populate(cache, entries)
-        with server_process(root, STUB, cache=cache, profile="release", binary=binary) as (base, process):
+        with server_process(root, STUB, cache=cache, binary=binary) as (base, process):
             def health():
                 return request(base, "/healthz")
 

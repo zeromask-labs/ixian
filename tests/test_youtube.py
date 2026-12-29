@@ -1,6 +1,5 @@
 """Offline YouTube extractor and Blood download policy regression tests."""
 
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -69,7 +68,6 @@ if [ -n "$saved" ]; then echo "$file" > "$saved"; else echo "$file"; fi
 """
 
 
-@unittest.skipUnless(os.environ.get("IXIAN_TEST_BLOOD"), "Blood-specific extraction policy")
 class YoutubePolicy(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

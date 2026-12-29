@@ -1,16 +1,3 @@
-FROM rust:1.99.1-slim-bookworm AS builder
-WORKDIR /app
-
-# Build dependencies in their own layer so source edits stay cheap.
-COPY Cargo.toml Cargo.lock ./
-RUN mkdir src \
-  && echo 'fn main() {}' > src/main.rs \
-  && cargo build --release --locked --bin ixian \
-  && rm -rf src
-
-COPY src ./src
-RUN touch src/main.rs && cargo build --release --locked --bin ixian
-
 FROM debian:bookworm-slim AS blood-builder
 ARG TARGETARCH
 WORKDIR /app
@@ -32,7 +19,7 @@ COPY blood/*.blood ./
 RUN blood test && blood check && blood lint \
     && blood build --release --opt s --lto full -o /app/ixian
 
-FROM node:24-bookworm-slim AS runtime
+FROM node:24-bookworm-slim AS blood
 
 # Pin yt-dlp so extractor behavior is stable for a given source revision; the
 # scheduled workflow in .github/workflows/bump-ytdlp.yml opens a PR when a new
@@ -67,13 +54,13 @@ RUN mkdir -p /data/cookies \
 ENV YTDLP_PATH=/opt/yt-dlp/bin/yt-dlp \
     YTDLP_PLUGIN_DIR=/app/yt-dlp-plugins \
     IXIAN_COOKIE_DIR=/data/cookies \
-    RUST_LOG=ixian=info,tower_http=info \
     HOST=0.0.0.0 \
     PORT=3000
 
 WORKDIR /app
 COPY --chown=node:node yt-dlp-plugins ./yt-dlp-plugins
 RUN find /app/yt-dlp-plugins -name __pycache__ -type d -prune -exec rm -rf {} +
+COPY --from=blood-builder /app/ixian /usr/local/bin/ixian
 USER node
 
 EXPOSE 3000
@@ -81,9 +68,3 @@ STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["ixian"]
-
-FROM runtime AS blood
-COPY --from=blood-builder /app/ixian /usr/local/bin/ixian
-
-FROM runtime AS rust
-COPY --from=builder /app/target/release/ixian /usr/local/bin/ixian

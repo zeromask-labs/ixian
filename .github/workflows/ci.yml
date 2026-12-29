@@ -14,53 +14,53 @@ concurrency:
   group: ci-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  rust:
-    name: fmt, clippy, test
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Preserve the required check name on master.
+          - name: fmt, clippy, test
+            runner: blacksmith-2vcpu-ubuntu-2604
+            arch: amd64
+          - name: Blood on linux/arm64
+            runner: blacksmith-2vcpu-ubuntu-2404-arm
+            arch: arm64
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Test Blood and build the default image
+        run: docker build -t ixian:test .
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --locked
-
-      - name: Test jobs and cache with tear
+      - name: Test packaged server, yt-dlp and plugins on loopback
         run: |
-          cargo install --locked --git https://github.com/anomalyco/tear --tag v0.4.0 tear-cli
-          ./scripts/test-tear
+          docker run --rm --init --network none \
+            -v "$PWD/tests:/app/tests:ro" -e IXIAN_BINARY=/usr/local/bin/ixian \
+            ixian:test /opt/yt-dlp/bin/python -m unittest discover -s tests -v
 
       - uses: actions/setup-python@v6
+        if: matrix.arch == 'amd64'
         with:
           python-version: '3.12'
 
       - name: Test release safeguards
+        if: matrix.arch == 'amd64'
         run: python scripts/test_release.py -v
 
-      - name: Test pinned yt-dlp and bundled plugins on loopback
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.arch == 'amd64'
+        with:
+          components: rustfmt, clippy
+
+      - name: Check the Apple Shortcut generator
+        if: matrix.arch == 'amd64'
+        working-directory: tools/shortcut
         run: |
-          if ! command -v ffmpeg || ! command -v ffprobe; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
-          version=$(sed -n 's/^ARG YTDLP_VERSION=//p' Dockerfile)
-          test -n "$version"
-          python -m pip install "yt-dlp==$version"
-          cargo build --locked --bin ixian
-          python -m unittest discover -s tests -v
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked

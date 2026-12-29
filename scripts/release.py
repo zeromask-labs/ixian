@@ -14,7 +14,7 @@ import tomllib
 REPO = "zeromask-labs/ixian"
 # The published package still lives under its original GHCR owner.
 IMAGE = "ghcr.io/zeromask1337/ixian"
-SHORTCUT_SOURCE = "src/bin/build-shortcut.rs"
+SHORTCUT_SOURCE = "tools/shortcut/build-shortcut.rs"
 VERSION = r"(?:0|[1-9][0-9]*)"
 STABLE = re.compile(rf"{VERSION}\.{VERSION}\.{VERSION}")
 
@@ -45,8 +45,15 @@ def api(path, *args):
 
 
 def version_at(sha):
-    version = tomllib.loads(run("git", "show", f"{sha}:Cargo.toml"))["package"]["version"]
-    require(STABLE.fullmatch(version), "Expected stable Cargo version X.Y.Z")
+    # Image recovery can target a stable tag from before the Blood migration.
+    if run("git", "ls-tree", "--name-only", sha, "--", "blood/package.blood"):
+        package = run("git", "show", f"{sha}:blood/package.blood")
+        versions = re.findall(r'^\s*version:\s*"([^"]+)"\s*$', package, re.M)
+        require(len(versions) == 1, "Expected one version in blood/package.blood")
+        version = versions[0]
+    else:
+        version = tomllib.loads(run("git", "show", f"{sha}:Cargo.toml"))["package"]["version"]
+    require(STABLE.fullmatch(version), "Expected stable Ixian version X.Y.Z")
     return version
 
 
@@ -104,7 +111,7 @@ def recovery_commit(tag):
             "Recovery needs a published stable release")
     sha = run("git", "rev-parse", f"refs/tags/{tag}^{{commit}}")
     run("git", "merge-base", "--is-ancestor", sha, os.environ["GITHUB_SHA"])
-    require(tag == f"v{version_at(sha)}", "Tag and Cargo version differ")
+    require(tag == f"v{version_at(sha)}", "Tag and Ixian version differ")
     return sha
 
 

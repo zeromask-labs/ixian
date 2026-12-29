@@ -7,9 +7,9 @@ on:
       - '.github/workflows/**'
       - '.github/releases/**'
       - 'scripts/**'
-      - 'src/**'
+      - 'blood/**'
       - 'yt-dlp-plugins/**'
-      - 'Cargo.*'
+      - 'tools/shortcut/**'
       - 'Dockerfile'
       - '.dockerignore'
   workflow_dispatch:

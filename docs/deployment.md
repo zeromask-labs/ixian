@@ -2,57 +2,65 @@
 
 ## Requirements
 
-For the default Rust build from source (see [Blood](blood.md) for the experimental build):
+Docker and Compose include all build and media dependencies. For a native build on macOS or Linux, install
 
-- [Rust](https://rustup.rs) (edition 2021)
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`brew install yt-dlp`)
-- [ffmpeg](https://ffmpeg.org) and ffprobe for merging video and extracting audio (`brew install ffmpeg`)
-
-Docker deployments need none of these on the host; the image bundles them.
+- [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and Clang 16 or newer
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) with the YouTube EJS solver and a supported JavaScript runtime
+- [ffmpeg](https://ffmpeg.org) and ffprobe for merging video and extracting audio
 
 ## Run
 
+Build in `blood/` and start the executable from the repository root so ixian finds the bundled plugins.
+
 ```sh
-cargo run --release
+(cd blood && blood pkg fetch && blood build --release --opt s --lto full -o ixian)
+./blood/ixian
 ```
 
-Listens on `http://127.0.0.1:3000` by default.
+The server listens on `http://127.0.0.1:3000` by default. Blood is pre-alpha.
+Keep the service local or use an authenticated reverse proxy for remote access.
 
 ## Docker
 
-The [Release workflow](releases.md) publishes a multi-arch (`linux/amd64`, `linux/arm64`) image to GitHub Container Registry:
+From the repository root, build and start the [Compose service](../compose.yaml).
 
 ```sh
-docker run -d --init --name ixian -p 127.0.0.1:3000:3000 --restart unless-stopped \
-  ghcr.io/zeromask1337/ixian:latest
+docker compose up --build --wait
+curl -fsS http://127.0.0.1:3000/healthz
 ```
 
-`--init` reaps zombies left by yt-dlp/ffmpeg and forwards `SIGTERM` to the server. Or use the sample [`compose.yaml`](../compose.yaml) (already sets `init: true`, a temp volume and a shutdown grace period):
+**Upgrading an existing Compose installation** — Use the same Compose project name
+and directory to keep the media cache, yt-dlp cache and cookie volumes. Let active
+jobs finish first. Restarting clears the in-memory job registry. The Blood server
+can read existing cache objects. Check for `"implementation":"blood"` in the health
+response. A previously pulled image stays unchanged until you replace the container.
 
-```sh
-docker compose up -d
-```
-
-Each stable release publishes `latest`, the full version (`1.1.1`), the minor version (`1.1`) and the release tag (`v1.1.1`). For immutable deploys, pin the digest.
-
-```sh
-docker pull ghcr.io/zeromask1337/ixian@sha256:<digest>
-```
-
-Find the verified digest in the **Release** run summary and in new GitHub release notes.
-
-To build locally instead:
+For standalone Docker, build the default image from the same checkout.
 
 ```sh
 docker build -t ixian .
 docker run -d --init --name ixian -p 127.0.0.1:3000:3000 --restart unless-stopped ixian
 ```
 
-Multi-stage build: `rust:1.99` compiles the binary, `node:24-bookworm-slim` runs it with Node
-(yt-dlp's JS runtime for YouTube challenges), yt-dlp (PyPI + EJS) and ffmpeg. `HOST=0.0.0.0`,
-`YTDLP_PATH`, `YTDLP_PLUGIN_DIR`, `IXIAN_COOKIE_DIR=/data/cookies` and the yt-dlp config
-(`--js-runtimes node`) are preset. Any [config](#config-env) var can be overridden with `-e`,
-e.g. `-e YTDLP_FORMAT='bv*+ba/b'`.
+`--init` reaps child processes and forwards `SIGTERM`. Compose sets `init: true`
+and a shutdown grace period.
+
+The [Release workflow](releases.md) publishes a multi-arch image for `linux/amd64`
+and `linux/arm64` to GitHub Container Registry. Merging a PR does not update
+`ghcr.io/zeromask1337/ixian:latest`. Images through `v1.1.1` contain the old Rust
+server. For immutable deployments, use the digest from the **Release** summary
+or GitHub release notes for a release that includes the migration.
+
+```sh
+docker pull ghcr.io/zeromask1337/ixian@sha256:<digest>
+```
+
+The builder verifies the Blood compiler archive, fetches locked dependencies and
+runs the Blood tests, type checker and linter. The runtime uses `node:24-bookworm-slim`
+with Node, yt-dlp, EJS and ffmpeg. It sets `HOST=0.0.0.0`, `YTDLP_PATH`,
+`YTDLP_PLUGIN_DIR`, `IXIAN_COOKIE_DIR=/data/cookies` and `--js-runtimes node`.
+Override [settings](#config-env) with Docker's `-e` flag.
+
 yt-dlp is pinned with the `YTDLP_VERSION` build arg so extractor behavior does not change between
 builds of the same source. The
 [`Bump yt-dlp`](../.github/workflows/bump-ytdlp.yml) workflow checks PyPI daily and opens a PR when a
@@ -64,7 +72,7 @@ Mount a volume at `/data/cookies` to persist the [cookie store](cookies.md#cooki
 docker run -d --init --name ixian -p 127.0.0.1:3000:3000 --restart unless-stopped \
   -v ixian-cookies:/data/cookies \
   -e IXIAN_TOKEN='change-me' \
-  ghcr.io/zeromask1337/ixian:latest
+  ixian
 ```
 
 For a bind mount, make it writable by the container user (uid/gid `1000`):
@@ -91,7 +99,7 @@ kill yt-dlp/ffmpeg process groups, then remove temp dirs.
 | `YTDLP_PATH` | `yt-dlp` | yt-dlp binary |
 | `YTDLP_PLUGIN_DIR` | `<repo>/yt-dlp-plugins` | yt-dlp plugin directory (skipped when missing) |
 | `YTDLP_FORMAT` | best playable mp4 (H.264/AAC) | selector for `quality=best` when `format` is not passed |
-| `YTDLP_TIMEOUT_MS` | `600000` | default per-download timeout (capped at `MAX_TIMEOUT_MS`) |
+| `YTDLP_TIMEOUT_MS` | `600000` | default per-download timeout (capped at 600000 ms) |
 | `YTDLP_INFO_TIMEOUT_MS` | `15000` | default `/info` probe timeout |
 | `MAX_CONCURRENT` | `4` | maximum downloads running at once, sync and async jobs combined |
 | `MAX_QUEUE` | `32` | maximum async jobs waiting for a download slot |
@@ -100,7 +108,9 @@ kill yt-dlp/ffmpeg process groups, then remove temp dirs.
 | `FFMPEG_PATH` | `ffmpeg` | ffmpeg binary for `compatibility=quicktime` |
 | `FFPROBE_PATH` | `ffprobe` | ffprobe binary used to detect codecs |
 | `IXIAN_SHUTDOWN_GRACE_MS` | `15000` | hard limit for draining connections after `SIGTERM` |
-| `RUST_LOG` | `ixian=info,tower_http=info` | tracing filter |
+| `IXIAN_LOG` | `info` | use `off` to disable request logs. Falls back to the legacy `RUST_LOG` setting |
+| `IXIAN_YOUTUBE_FAST` | `on` | [reduce discovery time](blood.md#youtube-download-latency) for eligible anonymous YouTube downloads |
+| `IXIAN_YOUTUBE_PROXY` | unset | server-side HTTP, HTTPS or SOCKS5 endpoint for YouTube, without credentials or a path |
 | `IXIAN_SNI` | `example.com` | decoy TLS SNI for Meta hosts (empty/`off` disables); see [Instagram notes](cookies.md#platform-notes) |
 | `IXIAN_IG_CDN_HOST` | `scontent.cdninstagram.com` | shared Instagram CDN host (empty disables the rewrite) |
 | `IXIAN_COOKIE_DIR` | unset | cookie store directory (Docker: `/data/cookies`); auto-loads `<platform>.txt` and enables cookie writes |
@@ -111,10 +121,11 @@ kill yt-dlp/ffmpeg process groups, then remove temp dirs.
 
 ## CI
 
-[CI](../.github/workflows/ci.yml) runs Rust formatting, Clippy, unit, HTTP and tear tests, then
-the bundled plugin and loopback tests with the Dockerfile's yt-dlp pin on master pushes and pull
-requests. [Release](../.github/workflows/release.yml) rehearses packaging on relevant PRs
-and repeats CI on manual dispatch.
+[CI](../.github/workflows/ci.yml) builds the default image on native Blacksmith
+amd64 and arm64 runners and runs the API, media and plugin tests inside it with
+external networking disabled. It also checks the Apple Shortcut generator and release
+safeguards. [Release](../.github/workflows/release.yml) rehearses packaging on relevant
+PRs and repeats CI on manual dispatch.
 
 [`bump-ytdlp.yml`](../.github/workflows/bump-ytdlp.yml) runs daily, compares the Dockerfile's pinned
 `YTDLP_VERSION` with PyPI, and opens a PR when a newer yt-dlp exists.
