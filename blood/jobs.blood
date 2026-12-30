@@ -37,7 +37,8 @@ priv struct Server {
     started: u64
     active: u64 = 0
     keys: Set<str> = Set.new()
-    pending: Vec<Work> = []
+    // Requeue small handles each poll and keep the full Work records in place.
+    pending: Vec<std.Box<Work>> = []
     history: Map<str, Job> = Map.new()
     peers: Vec<Client> = []
     clears: Vec<Client> = []
@@ -293,7 +294,8 @@ priv fn retire(mut s: Server, move w: Work, running: bool) needs { Runtime } {
 
 priv fn queue_size(s: Server) -> u64 {
     let n: u64 = 0
-    for w in s.pending {
+    for item in s.pending {
+        let w = item.view()
         if !w.job.id.is_empty() && w.job.status == "queued" { n += 1 }
     }
     n
@@ -316,7 +318,7 @@ priv fn submit(mut s: Server, mut c: Client, move spec: Spec, job: bool) needs {
         work.deadline = now() + work.spec.timeout
         work.client = std.mem.replace(mut c, move Client {})
     }
-    s.pending.push(move work)
+    s.pending.push(std.Box.new(move work))
 }
 
 priv fn expire_jobs(mut s: Server, all: bool) needs { Runtime } {

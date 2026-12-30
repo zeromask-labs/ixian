@@ -22,19 +22,21 @@ priv fn job_route(mut s: Server, mut c: Client, raw: str, file: bool, delete: bo
     let id = parsed.text()
     let position: u64 = 0
     for i in 0..s.pending.len() {
-        if s.pending[i].job.status == "queued" && !s.pending[i].job.id.is_empty() { position += 1 }
-        if s.pending[i].job.id != id { continue }
-        let running = s.pending[i].job.status == "running"
-        if file { fail conflict(s.pending[i].job.status) }
+        let w = s.pending[i].view()
+        if w.job.status == "queued" && !w.job.id.is_empty() { position += 1 }
+        if w.job.id != id { continue }
+        let running = w.job.status == "running"
+        if file { fail conflict(w.job.status) }
         if delete {
-            let w = s.pending.remove(i) ?? fail internal("missing job")
-            w.job.status = "cancelled"
-            w.job.eta = .None
-            retire(mut s, move w, running)
+            let item = s.pending.remove(i) ?? fail internal("missing job")
+            let cancelled = item.into_inner()
+            cancelled.job.status = "cancelled"
+            cancelled.job.eta = .None
+            retire(mut s, move cancelled, running)
             break
         }
         let pos = if running { 0 } else { position }
-        json(mut c, 200, snapshot(s.pending[i].job, pos))
+        json(mut c, 200, snapshot(w.job, pos))
         return
     }
     let .Some(j) = s.history.get_view(id) else { fail Problem { code: 404, message: "job not found" } }
@@ -133,41 +135,45 @@ priv fn service_client(mut s: Server, mut c: Client, ready: i16, mut buf: [u8]) 
     if c.fd >= 0 && (!c.conn.tx.is_empty() || c.file >= 0) { send(mut c) }
 }
 
+priv fn service_item(mut s: Server, mut w: Work, ready: bool, mut buf: [u8]) needs { Runtime } {
+    let disconnected = false
+    if ready && w.client.fd >= 0 {
+        let read = Os.read(w.client.fd, mut buf)
+        if read < 0 { disconnected = true }
+        if read > 0 { w.client.keep = false }
+    }
+    if disconnected {
+        close_client(mut w.client)
+        w.job.status = "cancelled"
+    } else if Os.stopped() != 0 {
+        if w.client.fd >= 0 { reject(mut w.client, Problem { code: 503, message: "server shutting down" }) }
+        w.job.status = "cancelled"
+    } else {
+        drive(mut s, mut w, mut buf) catch {
+            e => {
+                w.job.status = "failed"
+                w.job.eta = .None
+                if w.client.fd >= 0 { reject(mut w.client, e) }
+                else { w.job.error = error_json(e, true) }
+            },
+        }
+    }
+}
+
 // Each work item has a poll slot for its synchronous client, stdout and
 // stderr. A cache waiter owns neither a child nor a concurrency slot.
 priv fn service_work(mut s: Server, fds: Vec<PollFd>, base: u64, mut buf: [u8]) needs { Runtime } {
-    let queue = std.mem.replace(mut s.pending, move [])
-    queue.reverse()
+    let queue = std.mem.take(mut s.pending)
     let i = base
-    while !queue.is_empty() {
-        let w = queue.pop() ?? break
-        let running = w.job.status == "running"
-        let disconnected = false
-        if fds[i].ready != 0 && w.client.fd >= 0 {
-            let read = Os.read(w.client.fd, mut buf)
-            if read < 0 { disconnected = true }
-            if read > 0 { w.client.keep = false }
-        }
+    for item in move queue {
+        let running = item.view().job.status == "running"
+        let slot = item.view_of_mut()
+        service_item(mut s, mut slot[0], fds[i].ready != 0, mut buf)
         i += 3
-        if disconnected {
-            close_client(mut w.client)
-            w.job.status = "cancelled"
-        } else if Os.stopped() != 0 {
-            if w.client.fd >= 0 { reject(mut w.client, Problem { code: 503, message: "server shutting down" }) }
-            w.job.status = "cancelled"
-        } else {
-            drive(mut s, mut w, mut buf) catch {
-                e => {
-                    w.job.status = "failed"
-                    w.job.eta = .None
-                    if w.client.fd >= 0 { reject(mut w.client, e) }
-                    else { w.job.error = error_json(e, true) }
-                },
-            }
-        }
+        let w = item.view()
         if w.job.status == "running" || w.job.status == "queued" {
-            s.pending.push(move w)
-        } else { retire(mut s, move w, running) }
+            s.pending.push(move item)
+        } else { retire(mut s, move item.into_inner(), running) }
     }
 }
 
@@ -191,7 +197,8 @@ priv fn poll_once(mut s: Server, mut events: Events, mut buf: [u8], idle: i32) n
         events.fds.push(PollFd { fd: c.fd, events: interest })
     }
     let delay: i32 = if events.shutdown == 0 { idle } else { 10 }
-    for w in s.pending {
+    for item in s.pending {
+        let w = item.view()
         events.fds.push(PollFd { fd: w.client.fd })
         events.fds.push(PollFd { fd: w.process.child.out })
         events.fds.push(PollFd { fd: w.process.child.err })
@@ -310,6 +317,31 @@ test "routes reject missing and untrusted URLs" {
         c.query = "url=https://x.com/a"
         route(mut s, mut c)?
         assert s.pending.len() == 1
+    }
+}
+
+test "polling preserves queue order across a middle cancellation" {
+    provide { Os, std.sys.Host } {
+        let cache = Cache { entries: Map.new(), dirty: Set.new() }
+        let s = Server { cfg: Config { limit: 1 }, cache, version: .None, started: now(), active: 1 }
+        let ids: Vec<str> = []
+        for i in 0..3 {
+            let c = Client {}
+            let spec = parse(parameters("url=https://youtu.be/item$i", false)?, false, s.cfg)?
+            submit(mut s, mut c, move spec, true)?
+            ids.push(s.pending[i].view().job.id.clone())
+        }
+        let fds = Vec.filled(9, PollFd { fd: -1 })
+        let buf = Vec.filled<u8>(64, 0)
+        service_work(mut s, fds, 0, mut buf.slice_mut(0, 64))
+        for i in 0..3 { assert s.pending[i].view().job.id == ids[i] }
+        let response = Client {}
+        job_route(mut s, mut response, ids[1], false, true)?
+        service_work(mut s, fds, 0, mut buf.slice_mut(0, 64))
+        assert s.active == 1 && queue_size(s) == 2
+        assert s.pending[0].view().job.id == ids[0]
+        assert s.pending[1].view().job.id == ids[2]
+        assert s.history.get(ids[1])?.status == "cancelled"
     }
 }
 

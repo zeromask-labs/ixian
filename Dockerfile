@@ -5,11 +5,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git clang-16 libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eu; case "$TARGETARCH" in \
-      amd64) arch=x86_64; sha=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;; \
-      arm64) arch=arm64; sha=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;; \
+      amd64) arch=x86_64; sha=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a ;; \
+      arm64) arch=arm64; sha=ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8 ;; \
       *) exit 1 ;; \
     esac; \
-    curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-$arch.tar.gz" -o blood.tar.gz; \
+    curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-$arch.tar.gz" -o blood.tar.gz; \
     echo "$sha  blood.tar.gz" | sha256sum -c -; \
     mkdir /opt/blood; tar -xzf blood.tar.gz -C /opt/blood; rm blood.tar.gz
 ENV BLOOD_CC=clang-16 PATH="/opt/blood:${PATH}"
