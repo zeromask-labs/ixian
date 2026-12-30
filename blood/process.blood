@@ -63,6 +63,17 @@ priv fn collect(mut p: Process, mut buf: [u8]) -> i32 needs { Os } {
     rc
 }
 
+priv fn version_text(move stdout: Vec<u8>) -> Option<str> {
+    (try stdout.into_str()).ok().map { move text => text.trim() }.filter { text => !text.is_empty() }
+}
+
+test "downloader version requires nonblank UTF-8 output" {
+    assert version_text(std.bytes.of_str("  2026.12.12\r\n")) == .Some("2026.12.12")
+    assert version_text(std.bytes.of_str(" \t\r\n")).is_none()
+    assert version_text([]).is_none()
+    assert version_text([49, 255]).is_none()
+}
+
 priv fn version(path: str, mut buf: [u8]) -> Option<str> needs { Runtime } {
     let p = spawn(argv(path, ["--version"])) ?? return .None
     let end = now() + 5000
@@ -70,11 +81,8 @@ priv fn version(path: str, mut buf: [u8]) -> Option<str> needs { Runtime } {
         let fds: Vec<PollFd> = [PollFd { fd: p.child.out }, PollFd { fd: p.child.err }]
         Os.poll(mut fds.slice_mut(0, 2), 25)
         let rc = collect(mut p, mut buf)
-        if rc == 0 {
-            let text = p.stdout.to_str() ?? return .None
-            if !text.trim().is_empty() { return .Some(text.trim()) }
-        }
-        if rc >= 0 { return .None }
+        if rc == 0 { return version_text(std.mem.take(mut p.stdout)) }
+        if rc > 0 { return .None }
     }
     terminate(mut p)
     .None
