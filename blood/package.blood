@@ -1,7 +1,7 @@
 Package {
     name: "ixian"
     version: "1.1.1"
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
     entry: "ixian.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -13,6 +13,8 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["ix_*"]
-        common: Link { c_sources: ["posix.c"] }
+        links: [
+            Link { c_sources: ["posix.c"] }
+        ]
     }
 }

@@ -291,16 +291,12 @@ priv fn retire(mut s: Server, move w: Work, running: bool) needs { Runtime } {
     }
 }
 
-priv fn queue_size(s: Server) -> u64 {
-    let n: u64 = 0
-    for w in s.pending {
-        if !w.job.id.is_empty() && w.job.status == "queued" { n += 1 }
-    }
-    n
+priv fn queued_job(w: Work) -> bool {
+    !w.job.id.is_empty() && w.job.status == "queued"
 }
 
 priv fn submit(mut s: Server, mut c: Client, move spec: Spec, job: bool) needs { Runtime } fails { Problem } {
-    let position = queue_size(s) + 1
+    let position = std.slice.count(s.pending.view_of(), queued_job) + 1
     if job && position > s.cfg.queue {
         fail Problem { code: 429, message: "job queue is full (MAX_QUEUE=${s.cfg.queue})", hint: "wait for queued jobs to finish or raise MAX_QUEUE" }
     }
