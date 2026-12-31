@@ -22,7 +22,7 @@ priv fn job_route(mut s: Server, mut c: Client, raw: str, file: bool, delete: bo
     let id = parsed.text()
     let position: u64 = 0
     for i in 0..s.pending.len() {
-        if s.pending[i].job.status == "queued" && !s.pending[i].job.id.is_empty() { position += 1 }
+        if queued_job(s.pending[i]) { position += 1 }
         if s.pending[i].job.id != id { continue }
         let running = s.pending[i].job.status == "running"
         if file { fail conflict(s.pending[i].job.status) }

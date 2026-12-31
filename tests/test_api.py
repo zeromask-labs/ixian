@@ -237,16 +237,19 @@ class Api(unittest.TestCase):
 
     def test_cancelling_a_shared_job_releases_only_its_own_work(self):
         with self.server(MAX_CONCURRENT="1") as base:
-            def submit():
-                return "/jobs/" + request(base, "/jobs", {"url": "https://youtu.be/gated"})["id"]
+            def submit(position):
+                job = request(base, "/jobs", {"url": "https://youtu.be/gated"})
+                self.assertEqual(job["position"], position)
+                return "/jobs/" + job["id"]
 
             calls = self.root / "calls"
-            producer = submit()
+            producer = submit(1)
             wait_until(calls.exists)
-            cancelled, next_job, follower = submit(), submit(), submit()
+            cancelled, next_job, follower = submit(1), submit(2), submit(3)
             self.assertEqual(call(base, cancelled, "DELETE")[2]["status"], "cancelled")
             self.assertEqual(request(base, producer)["status"], "running")
             self.assertEqual(request(base, next_job)["position"], 1)
+            self.assertEqual(request(base, follower)["position"], 2)
             self.assertEqual(call(base, producer, "DELETE")[2]["status"], "cancelled")
             wait_until(lambda: len(calls.read_text().splitlines()) == 2)
             self.assertEqual(request(base, next_job)["status"], "running")

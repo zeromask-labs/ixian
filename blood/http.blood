@@ -120,8 +120,7 @@ priv fn serve_file(mut c: Client, m: Media, platform: str, inline: bool) needs {
     let st = std.sys.Fs.stat(m.path) ?? fail internal("missing file")
     let tag = "\"${st.inode}-${st.modified.ns}-${m.size}\""
     let kind = if inline { "inline" } else { "attachment" }
-    let name = ""
-    std.enc.push_percent(mut name, m.name, .Component)
+    let name = std.enc.percent_encode(m.name, .Component)
     let extra = "Cache-Control: private\r\nETag: $tag\r\nAccept-Ranges: bytes\r\nX-Ixian-Platform: $platform\r\nContent-Disposition: $kind; filename*=UTF-8''$name\r\n"
     let date = std.text.from_utf8_lossy(http.date_header(st.modified))
     extra.push("Last-Modified: ${date[6..date.len()]}")
@@ -194,6 +193,20 @@ priv fn send(mut c: Client) needs { Runtime } {
             let fd = c.fd
             c = Client { fd, deadline: now() + 30000 }
         } else { close_client(mut c) }
+    }
+}
+
+test "download headers encode UTF-8 filenames as a single component" {
+    provide { Os, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ixian-header")?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/clip.mp4"
+        std.sys.Fs.write_atomic(path, "abcd")?
+        let media = Media { path, name: "café + 50%;.mp4", size: 4, mime: "video/mp4" }
+        let c = Client { method: "HEAD" }
+        serve_file(mut c, media, "youtube", false)?
+        std.r#test.assert_contains("filename", c.conn.tx.to_str()?,
+            "Content-Disposition: attachment; filename*=UTF-8''caf%C3%A9%20%2B%2050%25%3B.mp4\r\n")
     }
 }
 

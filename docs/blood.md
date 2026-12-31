@@ -13,7 +13,7 @@ curl -fsS http://127.0.0.1:3000/healthz
 ```
 
 See [native builds and upgrades](deployment.md) and [testing](development.md).
-Blood 0.0.28 is pre-alpha and its cryptography libraries are unaudited.
+Blood 0.0.29 is pre-alpha and its cryptography libraries are unaudited.
 Keep the service on loopback or behind an authenticated reverse proxy.
 The process holds an exclusive lock on its cache. Use separate directories
 for simultaneous instances. Restarting clears the in-memory job registry.
