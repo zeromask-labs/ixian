@@ -4,7 +4,10 @@
 
 Docker and Compose include all build and media dependencies. For a native build on macOS or Linux, install
 
-- [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) and Clang 16 or newer
+- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
+- Clang 16+ on Linux x86-64, Clang 18+ on Linux ARM64, or Apple Clang 17+ on macOS ARM64.
+  The Linux x86-64 compiler requires an x86-64-v3 CPU, including under emulation.
+  On Debian 12 ARM64, install `clang-19` and `lld-19` and set `BLOOD_CC=clang-19`.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) with the YouTube EJS solver and a supported JavaScript runtime
 - [ffmpeg](https://ffmpeg.org) and ffprobe for merging video and extracting audio
 

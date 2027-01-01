@@ -1,7 +1,7 @@
 Package {
     name: "ixian"
     version: "1.1.1"
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     entry: "ixian.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

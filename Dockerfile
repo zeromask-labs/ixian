@@ -2,17 +2,17 @@ FROM debian:bookworm-slim AS blood-builder
 ARG TARGETARCH
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git clang-16 libc6-dev \
+      ca-certificates curl git clang-19 lld-19 libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eu; case "$TARGETARCH" in \
-      amd64) arch=x86_64; sha=9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083 ;; \
-      arm64) arch=arm64; sha=7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025 ;; \
+      amd64) arch=x86_64; sha=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab ;; \
+      arm64) arch=arm64; sha=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387 ;; \
       *) exit 1 ;; \
     esac; \
-    curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-linux-$arch.tar.gz" -o blood.tar.gz; \
+    curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-$arch.tar.gz" -o blood.tar.gz; \
     echo "$sha  blood.tar.gz" | sha256sum -c -; \
     mkdir /opt/blood; tar -xzf blood.tar.gz -C /opt/blood; rm blood.tar.gz
-ENV BLOOD_CC=clang-16 PATH="/opt/blood:${PATH}"
+ENV BLOOD_CC=clang-19 PATH="/opt/blood:${PATH}"
 COPY blood/package.blood blood/package.lock blood/posix.c ./
 RUN blood --version && blood pkg fetch
 COPY blood/*.blood ./
