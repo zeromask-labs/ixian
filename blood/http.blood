@@ -108,10 +108,20 @@ priv fn reject(mut c: Client, e: Problem) needs { Runtime } {
 }
 
 priv fn matches_etag(header: str, tag: str) -> bool {
-    for v in header.split(",") {
-        if v.trim() == "*" || v.trim() == tag || v.trim() == "W/$tag" { return true }
+    for part in header.split_views(",") {
+        let value = part.trim_view()
+        if value == "*" || value == tag || (value.starts_with("W/") && value[2..value.len()] == tag) { return true }
     }
     false
+}
+
+test "conditional headers match whole tags, weak tags and wildcards" {
+    let tag = "\"123456789-1700000000000000000-4096\""
+    assert matches_etag("\"other\",\t$tag ", tag)
+    assert matches_etag(" W/$tag , \"other\"", tag)
+    assert matches_etag(" *\t", tag)
+    assert !matches_etag("", tag)
+    assert !matches_etag("W/, W/ $tag, ${tag}extra", tag)
 }
 
 // Open before returning to the loop. Unlinking scratch or evicting this
